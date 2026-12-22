@@ -1,0 +1,1057 @@
+// nlx64.n — .nb -> нативный x64 ELF (self-hosted порт gen_nlx64.sh)
+// Использование: nlx64 in.nb out — argv через sys(16)
+// rdi = стек данных, r13 = fp кадра, rsp = стек вызовов.
+// sys N -> call api_N; переходы rel32 -> jmp на pc_<off>.
+
+// ---------- буфер кода ----------
+byte* C;                       // выходной код — heap (статические массивы эмитятся O(N) в .nbt)
+int CN;
+int DM;
+
+// метки: pc-метки — прямой индекс по гость-pc; именованные — lblpos[id]
+int* pcpos;
+int lblpos[80];
+
+// фиксапы: kind 1=rel32 2=rip32 3=abs64 4=rel8
+int* fixpos;
+int* fixkind;
+int* fixtgt;                   // >=0: pc-метка; (1<<40)+id: именованная
+int NFX;
+
+// входной .nb
+int gsz;
+byte* BIN;
+int CSZ;
+int DSZ;
+int CODE0;
+int DATA0;
+int BSS_TOTAL;
+int bssoff[80];                // id -> смещение в bss
+
+// ---------- регистры ----------
+const int RAX = 0;
+const int RCX = 1;
+const int RDX = 2;
+const int RBX = 3;
+const int RSP = 4;
+const int RBP = 5;
+const int RSI = 6;
+const int RDI = 7;
+const int R8  = 8;
+const int R9  = 9;
+const int R10 = 10;
+const int R14 = 14;
+
+// ---------- именованные метки ----------
+const int L_GDATA    = 1;
+const int L_GHEAPP   = 2;
+const int L_WSA_ADDR = 3;
+const int L_WSA_OPT  = 4;
+const int L_TSPEC    = 5;
+const int L_NX_STATUS= 6;
+const int L_NX_ARGV  = 7;
+const int L_NX_SH    = 8;
+const int L_NX_C     = 9;
+const int L_GLFD     = 10;
+const int L_GCFD     = 11;
+const int L_S40RR    = 12;
+const int L_GABIRSP  = 13;
+const int L_ITOEND   = 14;
+const int L_VSTACK   = 15;
+const int L_HEAP     = 16;
+const int L_S40BUF   = 17;
+const int L_API_EXIT0= 20;
+const int L_API_EXIT = 21;
+const int L_OP_BAD   = 22;
+const int L_OP_HW    = 23;
+const int L_SYS_EXIT = 24;
+const int L_API_PRINT= 25;
+const int L_API_PINT = 26;
+const int L_API_ALLOC= 27;
+const int L_API_FWRITE=28;
+const int L_API_FREAD= 29;
+const int L_API_NSOCKET=30;
+const int L_API_NSEND= 31;
+const int L_API_NRECV= 32;
+const int L_API_NCLOSE=33;
+const int L_API_NEXEC= 34;
+const int L_API_NSLEEP=35;
+const int L_API_NTIME= 36;
+const int L_API_FAPPEND=37;
+const int L_API_NLISTEN=38;
+const int L_API_NACCEPT=39;
+const int L_API_NARGV= 40;
+const int L_API_S40  = 41;
+const int L_API_S41  = 42;
+const int L_FR_HP    = 50;
+const int L_FR_FAIL  = 51;
+const int L_NS_CF    = 52;
+const int L_NS_FAIL  = 53;
+const int L_NX_CHILD = 54;
+const int L_NL_FAILFD= 55;
+const int L_NL_FAIL  = 56;
+const int L_NA_FAIL  = 57;
+const int L_S40_ACC  = 58;
+const int L_S40_FFD  = 59;
+const int L_S40_FAIL = 60;
+const int L_PN_POS   = 61;
+const int L_PN_LOOP  = 62;
+const int L_PN_NOSIGN= 63;
+const int L_AL_HAVE  = 64;
+
+const int LBL_BIT = 1099511627776;   // 1<<40
+
+int Lbl(int id) { lblpos[id] = CN; return 0; }
+int Lpc(int pc) { pcpos[pc] = CN; return 0; }
+
+// ---------- байты ----------
+int u8(int v)  { stb(C+CN, v & 255); CN = CN + 1; return v; }
+int u32(int v) { int i; i = 0; while i < 4 { stb(C+CN, (v >> (i*8)) & 255); CN = CN+1; i = i+1; } return v; }
+int u64(int v) { int i; i = 0; while i < 8 { stb(C+CN, (v >> (i*8)) & 255); CN = CN+1; i = i+1; } return v; }
+int w32at(int p, int v) { int i; i = 0; while i < 4 { stb(C+p+i, (v >> (i*8)) & 255); i = i+1; } return v; }
+int w64at(int p, int v) { int i; i = 0; while i < 8 { stb(C+p+i, (v >> (i*8)) & 255); i = i+1; } return v; }
+int e16(byte* b, int p, int v) { stb(b+p, v & 255); stb(b+p+1, (v >> 8) & 255); return v; }
+int e32(byte* b, int p, int v) { int i; i = 0; while i < 4 { stb(b+p+i, (v >> (i*8)) & 255); i = i+1; } return v; }
+int e64(byte* b, int p, int v) { int i; i = 0; while i < 8 { stb(b+p+i, (v >> (i*8)) & 255); i = i+1; } return v; }
+
+// ---------- фиксапы ----------
+int rel32(int t) { fixpos[NFX] = CN; fixkind[NFX] = 1; fixtgt[NFX] = t; NFX = NFX+1; u32(0); return 0; }
+int rip32(int t) { fixpos[NFX] = CN; fixkind[NFX] = 2; fixtgt[NFX] = t; NFX = NFX+1; u32(0); return 0; }
+int abs64(int t) { fixpos[NFX] = CN; fixkind[NFX] = 3; fixtgt[NFX] = t; NFX = NFX+1; u64(0); return 0; }
+int rel8f(int t) { fixpos[NFX] = CN; fixkind[NFX] = 4; fixtgt[NFX] = t; NFX = NFX+1; u8(0); return 0; }
+int NL(int id) { return LBL_BIT + id; }      // именованная метка -> tgt
+
+// ---------- кодирование ----------
+int REX(int w, int r, int x, int b) { u8(64 + (w&1)*8 + (r&1)*4 + (x&1)*2 + (b&1)); return 0; }
+int MODRM(int a, int b, int c) { u8(a*64 + (b&7)*8 + (c&7)); return 0; }
+int SIB(int a, int b, int c) { u8(a*64 + (b&7)*8 + (c&7)); return 0; }
+
+int disp_mode(int off, int base) {
+    if off == 0 && (base & 7) != 5 { DM = 0; return 0; }
+    if off >= -128 && off <= 127 { DM = 1; return 0; }
+    DM = 2; return 0;
+}
+int emit_disp(int m, int off, int base) {
+    if m == 1 { u8(off & 255); return 0; }
+    if m == 2 || (m == 0 && (base & 7) == 5) { u32(off); }
+    return 0;
+}
+
+// ---------- mov ----------
+int Mov_Ri64(int r, int imm) { REX(1,0,0,r>>3); u8(0xB8 + (r&7)); u64(imm); return 0; }
+int Mov_Ri32(int r, int imm) { if r >= 8 { REX(0,0,0,1); } u8(0xB8 + (r&7)); u32(imm); return 0; }
+int Mov_Rr64(int d, int s) { REX(1, s>>3, 0, d>>3); u8(0x89); MODRM(3, s&7, d&7); return 0; }
+int Mov_Rm64(int d, int base, int off) {
+    disp_mode(off, base); int m; m = DM;
+    REX(1, d>>3, 0, base>>3); u8(0x8B);
+    MODRM(m, d&7, base&7);
+    if (base & 7) == 4 { SIB(0, 4, base&7); }
+    emit_disp(m, off, base); return 0;
+}
+int Mov_Mr64(int base, int off, int s) {
+    disp_mode(off, base); int m; m = DM;
+    REX(1, s>>3, 0, base>>3); u8(0x89);
+    MODRM(m, s&7, base&7);
+    if (base & 7) == 4 { SIB(0, 4, base&7); }
+    emit_disp(m, off, base); return 0;
+}
+int Mov_Rm8(int d, int base, int off) {
+    disp_mode(off, base); int m; m = DM;
+    if d >= 8 || base >= 8 { REX(0, d>>3, 0, base>>3); }
+    u8(0x8A); MODRM(m, d&7, base&7);
+    if (base & 7) == 4 { SIB(0, 4, base&7); }
+    emit_disp(m, off, base); return 0;
+}
+int Mov_Mr8(int base, int off, int s) {
+    disp_mode(off, base); int m; m = DM;
+    if s >= 8 || base >= 8 { REX(0, s>>3, 0, base>>3); }
+    u8(0x88); MODRM(m, s&7, base&7);
+    if (base & 7) == 4 { SIB(0, 4, base&7); }
+    emit_disp(m, off, base); return 0;
+}
+int Movzx_Rm8(int d, int base, int off) {
+    disp_mode(off, base); int m; m = DM;
+    if d >= 8 || base >= 8 { REX(0, d>>3, 0, base>>3); }
+    u8(0x0F); u8(0xB6); MODRM(m, d&7, base&7);
+    if (base & 7) == 4 { SIB(0, 4, base&7); }
+    emit_disp(m, off, base); return 0;
+}
+int Movsx_Rm8(int d, int base, int off) {
+    disp_mode(off, base); int m; m = DM;
+    REX(1, d>>3, 0, base>>3);
+    u8(0x0F); u8(0xBE); MODRM(m, d&7, base&7);
+    if (base & 7) == 4 { SIB(0, 4, base&7); }
+    emit_disp(m, off, base); return 0;
+}
+int Movsxd_Rm32(int d, int base, int off) {
+    disp_mode(off, base); int m; m = DM;
+    REX(1, d>>3, 0, base>>3);
+    u8(0x63); MODRM(m, d&7, base&7);
+    if (base & 7) == 4 { SIB(0, 4, base&7); }
+    emit_disp(m, off, base); return 0;
+}
+int Mov_Rm32(int d, int base, int off) {
+    disp_mode(off, base); int m; m = DM;
+    if d >= 8 || base >= 8 { REX(0, d>>3, 0, base>>3); }
+    u8(0x8B); MODRM(m, d&7, base&7);
+    if (base & 7) == 4 { SIB(0, 4, base&7); }
+    emit_disp(m, off, base); return 0;
+}
+int Lea_Rip(int d) { REX(1, d>>3, 0, 0); u8(0x8D); MODRM(0, d&7, 5); return 0; }
+int Mov_Mr64Imm(int base, int off, int imm) {
+    disp_mode(off, base); int m; m = DM;
+    REX(1, 0, 0, base>>3); u8(0xC7);
+    MODRM(m, 0, base&7);
+    if (base & 7) == 4 { SIB(0, 4, base&7); }
+    emit_disp(m, off, base); u32(imm); return 0;
+}
+int Mov_Mi8(int base, int off, int imm) {
+    disp_mode(off, base); int m; m = DM;
+    if base >= 8 { REX(0,0,0,1); }
+    u8(0xC6); MODRM(m, 0, base&7);
+    if (base & 7) == 4 { SIB(0, 4, base&7); }
+    emit_disp(m, off, base); u8(imm & 255); return 0;
+}
+int Bswap_R32(int r) { if r >= 8 { REX(0,0,0,1); } u8(0x0F); u8(0xC8 + (r&7)); return 0; }
+
+// ---------- арифметика ----------
+int Add_Ri64(int r, int imm) {
+    REX(1,0,0,r>>3);
+    if imm >= -128 && imm <= 127 { u8(0x83); MODRM(3,0,r&7); u8(imm&255); return 0; }
+    u8(0x81); MODRM(3,0,r&7); u32(imm); return 0;
+}
+int Sub_Ri64(int r, int imm) {
+    REX(1,0,0,r>>3);
+    if imm >= -128 && imm <= 127 { u8(0x83); MODRM(3,5,r&7); u8(imm&255); return 0; }
+    u8(0x81); MODRM(3,5,r&7); u32(imm); return 0;
+}
+int And_Ri64(int r, int imm) {
+    REX(1,0,0,r>>3);
+    if imm >= -128 && imm <= 127 { u8(0x83); MODRM(3,4,r&7); u8(imm&255); return 0; }
+    u8(0x81); MODRM(3,4,r&7); u32(imm); return 0;
+}
+int Add_Rr64(int d, int s) { REX(1, s>>3, 0, d>>3); u8(0x01); MODRM(3, s&7, d&7); return 0; }
+int Sub_Rr64(int d, int s) { REX(1, s>>3, 0, d>>3); u8(0x29); MODRM(3, s&7, d&7); return 0; }
+int And_Rr64(int d, int s) { REX(1, s>>3, 0, d>>3); u8(0x21); MODRM(3, s&7, d&7); return 0; }
+int Or_Rr64(int d, int s)  { REX(1, s>>3, 0, d>>3); u8(0x09); MODRM(3, s&7, d&7); return 0; }
+int Xor_Rr64(int d, int s) { REX(1, s>>3, 0, d>>3); u8(0x31); MODRM(3, s&7, d&7); return 0; }
+int Xor_Rr32(int d, int s) { if d >= 8 || s >= 8 { REX(0, s>>3, 0, d>>3); } u8(0x31); MODRM(3, s&7, d&7); return 0; }
+int Cmp_Rr64(int d, int s) { REX(1, s>>3, 0, d>>3); u8(0x39); MODRM(3, s&7, d&7); return 0; }
+int Test_Rr64(int d, int s) { REX(1, s>>3, 0, d>>3); u8(0x85); MODRM(3, s&7, d&7); return 0; }
+int Imul_Rr64(int d, int s) { REX(1, d>>3, 0, s>>3); u8(0x0F); u8(0xAF); MODRM(3, d&7, s&7); return 0; }
+int Idiv_R64(int s) { REX(1,0,0,s>>3); u8(0xF7); MODRM(3, 7, s&7); return 0; }
+int Div_R64(int s)  { REX(1,0,0,s>>3); u8(0xF7); MODRM(3, 6, s&7); return 0; }
+int Cqo() { u8(0x48); u8(0x99); return 0; }
+int Neg_R64(int r) { REX(1,0,0,r>>3); u8(0xF7); MODRM(3, 3, r&7); return 0; }
+int Not_R64(int r) { REX(1,0,0,r>>3); u8(0xF7); MODRM(3, 2, r&7); return 0; }
+int Dec_R64(int r) { REX(1,0,0,r>>3); u8(0xFF); MODRM(3, 1, r&7); return 0; }
+int Shl_Rc64(int r) { REX(1,0,0,r>>3); u8(0xD3); MODRM(3, 4, r&7); return 0; }
+int Shr_Rc64(int r) { REX(1,0,0,r>>3); u8(0xD3); MODRM(3, 5, r&7); return 0; }
+int Shr_Ri64(int r, int n) { REX(1,0,0,r>>3); u8(0xC1); MODRM(3, 5, r&7); u8(n&255); return 0; }
+int Setcc(int cc) { u8(0x0F); u8(0x90 + cc); MODRM(3, 0, 0); return 0; }
+int Movzx_Rr8(int d, int s) { if d >= 8 || s >= 8 { REX(0, s>>3, 0, d>>3); } u8(0x0F); u8(0xB6); MODRM(3, s&7, d&7); return 0; }
+
+// ---------- SSE2 ----------
+int Movq_XmmR(int x, int r) { u8(0x66); REX(1, x>>3, 0, r>>3); u8(0x0F); u8(0x6E); MODRM(3, x&7, r&7); return 0; }
+int Movq_RXmm(int r, int x) { u8(0x66); REX(1, r>>3, 0, x>>3); u8(0x0F); u8(0x7E); MODRM(3, x&7, r&7); return 0; }
+int Sd2(int op, int d, int s) { u8(0xF2); u8(0x0F); u8(op); MODRM(3, d&7, s&7); return 0; }
+int Ucomisd(int d, int s) { u8(0x66); u8(0x0F); u8(0x2E); MODRM(3, d&7, s&7); return 0; }
+int Cvtsi2sd(int x, int r) { u8(0xF2); REX(1, x>>3, 0, r>>3); u8(0x0F); u8(0x2A); MODRM(3, x&7, r&7); return 0; }
+int Cvttsd2si(int r, int x) { u8(0xF2); REX(1, r>>3, 0, x>>3); u8(0x0F); u8(0x2C); MODRM(3, r&7, x&7); return 0; }
+
+// ---------- стек/переходы ----------
+int Push_R64(int r) { if r >= 8 { REX(0,0,0,1); } u8(0x50 + (r&7)); return 0; }
+int Pop_R64(int r)  { if r >= 8 { REX(0,0,0,1); } u8(0x58 + (r&7)); return 0; }
+int Ret() { u8(0xC3); return 0; }
+int Call_Rel(int t) { u8(0xE8); rel32(t); return 0; }
+int Jmp_Rel(int t)  { u8(0xE9); rel32(t); return 0; }
+int Jcc_Rel(int cc, int t) { u8(0x0F); u8(0x80 + cc); rel32(t); return 0; }
+int Jcc_S(int cc, int t)   { u8(0x70 + cc); rel8f(t); return 0; }
+int SysCall() { u8(0x0F); u8(0x05); return 0; }
+
+// cc: e=4 ne=5 l=12 ge=13 le=14 g=15 b=2 ae=3 a=7 be=6 ns=9
+const int CC_E = 4;
+const int CC_NE = 5;
+const int CC_L = 12;
+const int CC_GE = 13;
+const int CC_LE = 14;
+const int CC_G = 15;
+const int CC_B = 2;
+const int CC_AE = 3;
+const int CC_A = 7;
+const int CC_NS = 9;
+
+// push rax на стек данных; BIN: два операнда -> rdx=b rax=a
+int PUSH() { Sub_Ri64(RDI, 8); Mov_Mr64(RDI, 0, RAX); return 0; }
+int BINOP() { Mov_Rm64(RDX, RDI, 0); Mov_Rm64(RAX, RDI, 8); Add_Ri64(RDI, 16); return 0; }
+int BINP() { Sub_Ri64(RDI, 8); Mov_Mr64(RDI, 0, RAX); return 0; }
+
+int Sys_Begin() { Mov_Rr64(12, RDI); Push_R64(RSI); return 0; }
+int Sys_End()   { Mov_Rr64(RDI, 12); Pop_R64(RSI); return 0; }
+
+// linux x86_64
+const int NR_read = 0;
+const int NR_write = 1;
+const int NR_open = 2;
+const int NR_close = 3;
+const int NR_lseek = 8;
+const int NR_nanosleep = 35;
+const int NR_socket = 41;
+const int NR_connect = 42;
+const int NR_accept = 43;
+const int NR_sendto = 44;
+const int NR_bind = 49;
+const int NR_listen = 50;
+const int NR_setsockopt = 54;
+const int NR_fork = 57;
+const int NR_execve = 59;
+const int NR_exit = 60;
+const int NR_wait4 = 61;
+const int NR_clock_gettime = 228;
+
+// ============================================================
+//  api_* — sys-примитивы (конец каждого = Ret)
+// ============================================================
+int emit_api() {
+    Lbl(L_API_EXIT0); Xor_Rr32(RCX, RCX);
+    Lbl(L_API_EXIT);
+        Mov_Rr64(RDI, RCX); Mov_Ri64(RAX, NR_exit); SysCall();
+    Lbl(L_OP_BAD); Mov_Ri32(RCX, 4); Jmp_Rel(NL(L_API_EXIT));
+    Lbl(L_OP_HW);  Mov_Ri32(RCX, 10); Jmp_Rel(NL(L_API_EXIT));
+
+    // sys 0: exit(code)
+    Lbl(L_SYS_EXIT);
+        Mov_Rm64(RDI, RDI, 0); Mov_Ri64(RAX, NR_exit); SysCall();
+
+    // sys 1: print(ptr,len)
+    Lbl(L_API_PRINT);
+        Sys_Begin();
+        Mov_Rm64(RSI, 12, 8); Mov_Rm64(RDX, 12, 0);
+        Mov_Ri64(RDI, 1); Mov_Ri64(RAX, NR_write); SysCall();
+        Sys_End();
+        Add_Ri64(RDI, 8); Mov_Mr64(RDI, 0, RAX); Ret();
+
+    // sys 2: pint(val)
+    Lbl(L_API_PINT);
+        Mov_Rm64(RAX, RDI, 0); Add_Ri64(RDI, 8);
+        Xor_Rr32(R8, R8);
+        Test_Rr64(RAX, RAX);
+        Jcc_S(CC_NS, NL(L_PN_POS));
+        Neg_R64(RAX); Mov_Ri32(R8, 1);
+    Lbl(L_PN_POS);
+        Lea_Rip(RCX); rip32(NL(L_ITOEND));
+        Mov_Ri64(R10, 10);
+    Lbl(L_PN_LOOP);
+        Xor_Rr32(RDX, RDX);
+        Div_R64(R10);
+        Add_Ri64(RDX, 48);
+        Dec_R64(RCX);
+        Mov_Mr8(RCX, 0, RDX);
+        Test_Rr64(RAX, RAX);
+        Jcc_S(CC_NE, NL(L_PN_LOOP));
+        Test_Rr64(R8, R8);
+        Jcc_S(CC_E, NL(L_PN_NOSIGN));
+        Dec_R64(RCX);
+        Mov_Mi8(RCX, 0, 45);
+    Lbl(L_PN_NOSIGN);
+        Lea_Rip(R8); rip32(NL(L_ITOEND));
+        Sub_Rr64(R8, RCX);
+        Sys_Begin();
+        Mov_Ri64(RDI, 1); Mov_Rr64(RSI, RCX); Mov_Rr64(RDX, R8);
+        Mov_Ri64(RAX, NR_write); SysCall();
+        Sys_End();
+        Ret();
+
+    // sys 3: alloc(size) -> ptr
+    Lbl(L_API_ALLOC);
+        Mov_Rm64(RAX, RDI, 0);
+        Add_Ri64(RAX, 15);
+        And_Ri64(RAX, -16);
+        Lea_Rip(R10); rip32(NL(L_GHEAPP));
+        Mov_Rm64(RCX, R10, 0);
+        Test_Rr64(RCX, RCX);
+        Jcc_Rel(CC_NE, NL(L_AL_HAVE));
+        Lea_Rip(RCX); rip32(NL(L_HEAP));
+    Lbl(L_AL_HAVE);
+        Mov_Rr64(RDX, RCX);
+        Add_Rr64(RDX, RAX);
+        Mov_Mr64(R10, 0, RDX);
+        Mov_Mr64(RDI, 0, RCX);
+        Ret();
+
+    // sys 4: fwrite(path,ptr,len)
+    Lbl(L_API_FWRITE);
+        Sys_Begin();
+        Mov_Rm64(RDI, 12, 16);
+        Mov_Ri64(RSI, 0x241); Mov_Ri64(RDX, 420);
+        Mov_Ri64(RAX, NR_open); SysCall();
+        Mov_Rr64(R14, RAX);
+        Mov_Rm64(RSI, 12, 8); Mov_Rm64(RDX, 12, 0);
+        Mov_Rr64(RDI, R14); Mov_Ri64(RAX, NR_write); SysCall();
+        Mov_Rr64(RDI, R14); Mov_Ri64(RAX, NR_close); SysCall();
+        Sys_End();
+        Add_Ri64(RDI, 16); Mov_Mr64(RDI, 0, RAX); Ret();
+
+    // sys 5: fread(path) -> ptr size
+    Lbl(L_API_FREAD);
+        Sys_Begin();
+        Mov_Rm64(RDI, 12, 0);
+        Xor_Rr32(RSI, RSI); Xor_Rr32(RDX, RDX);
+        Mov_Ri64(RAX, NR_open); SysCall();
+        Test_Rr64(RAX, RAX);
+        Jcc_Rel(CC_L, NL(L_FR_FAIL));
+        Mov_Rr64(R14, RAX);
+        Mov_Rr64(RDI, R14); Xor_Rr32(RSI, RSI);
+        Mov_Ri64(RDX, 2); Mov_Ri64(RAX, NR_lseek); SysCall();
+        Mov_Rr64(RBP, RAX);
+        Mov_Rr64(RDI, R14); Xor_Rr32(RSI, RSI); Xor_Rr32(RDX, RDX);
+        Mov_Ri64(RAX, NR_lseek); SysCall();
+        Lea_Rip(R10); rip32(NL(L_GHEAPP));
+        Mov_Rm64(R9, R10, 0);
+        Test_Rr64(R9, R9);
+        Jcc_S(CC_NE, NL(L_FR_HP));
+        Lea_Rip(R9); rip32(NL(L_HEAP));
+        Mov_Mr64(R10, 0, R9);
+    Lbl(L_FR_HP);
+        Mov_Rr64(RCX, R9); Add_Rr64(RCX, RBP); Add_Ri64(RCX, 24);
+        Mov_Mr64(R10, 0, RCX);
+        Mov_Rr64(RDI, R14); Mov_Rr64(RSI, R9); Mov_Rr64(RDX, RBP);
+        Mov_Ri64(RAX, NR_read); SysCall();
+        Mov_Rr64(RDI, R14); Mov_Ri64(RAX, NR_close); SysCall();
+        Sys_End();
+        Sub_Ri64(RDI, 8);
+        Mov_Mr64(RDI, 8, R9);
+        Mov_Mr64(RDI, 0, RBP);
+        Ret();
+    Lbl(L_FR_FAIL);
+        Sys_End();
+        Sub_Ri64(RDI, 8);
+        Xor_Rr32(RAX, RAX);
+        Mov_Mr64(RDI, 8, RAX);
+        Mov_Mr64(RDI, 0, RAX);
+        Ret();
+
+    // sys 6: nsock(proto,ip,port) -> fd | -errno
+    Lbl(L_API_NSOCKET);
+        Lea_Rip(R14); rip32(NL(L_WSA_ADDR));
+        Mov_Mr64Imm(R14, 0, 0); Mov_Mr64Imm(R14, 8, 0);
+        Mov_Mi8(R14, 0, 2);
+        Mov_Rm64(RAX, RDI, 0);
+        Bswap_R32(RAX); Shr_Ri64(RAX, 16);
+        Mov_Mr8(R14, 2, RAX); Shr_Ri64(RAX, 8); Mov_Mr8(R14, 3, RAX);
+        Mov_Rm64(RAX, RDI, 8);
+        Bswap_R32(RAX);
+        Mov_Mr8(R14, 4, RAX);
+        Shr_Ri64(RAX, 8); Mov_Mr8(R14, 5, RAX);
+        Shr_Ri64(RAX, 8); Mov_Mr8(R14, 6, RAX);
+        Shr_Ri64(RAX, 8); Mov_Mr8(R14, 7, RAX);
+        Sys_Begin();
+        Mov_Ri64(RDI, 2);
+        Mov_Rm64(RSI, 12, 16);
+        Xor_Rr32(RDX, RDX);
+        Mov_Ri64(RAX, NR_socket); SysCall();
+        Test_Rr64(RAX, RAX);
+        Jcc_Rel(CC_L, NL(L_NS_FAIL));
+        Mov_Rr64(R14, RAX);
+        Mov_Rr64(RDI, R14);
+        Lea_Rip(RSI); rip32(NL(L_WSA_ADDR));
+        Mov_Ri64(RDX, 16); Mov_Ri64(RAX, NR_connect); SysCall();
+        Test_Rr64(RAX, RAX);
+        Jcc_Rel(CC_L, NL(L_NS_CF));
+        Lea_Rip(R10); rip32(NL(L_WSA_OPT));
+        Mov_Mr64Imm(R10, 0, 60); Mov_Mr64Imm(R10, 8, 0);
+        Mov_Rr64(RDI, R14);
+        Mov_Ri64(RSI, 1); Mov_Ri64(RDX, 20); Mov_Ri64(R8, 16);
+        Mov_Ri64(RAX, NR_setsockopt); SysCall();
+        Sys_End();
+        Add_Ri64(RDI, 16);
+        Mov_Mr64(RDI, 0, R14);
+        Ret();
+    Lbl(L_NS_CF);
+        Mov_Rr64(RBP, RAX);
+        Mov_Rr64(RDI, R14); Mov_Ri64(RAX, NR_close); SysCall();
+        Mov_Rr64(RAX, RBP);
+    Lbl(L_NS_FAIL);
+        Sys_End();
+        Add_Ri64(RDI, 16);
+        Mov_Mr64(RDI, 0, RAX);
+        Ret();
+
+    // sys 7: nsend(fd,buf,len) -> sent | -errno
+    Lbl(L_API_NSEND);
+        Sys_Begin();
+        Mov_Rm64(RDI, 12, 16); Mov_Rm64(RSI, 12, 8); Mov_Rm64(RDX, 12, 0);
+        Xor_Rr32(R10, R10); Xor_Rr32(R8, R8); Xor_Rr32(R9, R9);
+        Mov_Ri64(RAX, NR_sendto); SysCall();
+        Sys_End();
+        Add_Ri64(RDI, 16); Mov_Mr64(RDI, 0, RAX); Ret();
+
+    // sys 8: nrecv(fd,buf,max) -> got | -errno
+    Lbl(L_API_NRECV);
+        Sys_Begin();
+        Mov_Rm64(RDI, 12, 16); Mov_Rm64(RSI, 12, 8); Mov_Rm64(RDX, 12, 0);
+        Mov_Ri64(RAX, NR_read); SysCall();
+        Sys_End();
+        Add_Ri64(RDI, 16); Mov_Mr64(RDI, 0, RAX); Ret();
+
+    // sys 9: nclose(fd) -> 0 | -errno
+    Lbl(L_API_NCLOSE);
+        Sys_Begin();
+        Mov_Rm64(RDI, 12, 0);
+        Mov_Ri64(RAX, NR_close); SysCall();
+        Sys_End();
+        Mov_Mr64(RDI, 0, RAX); Ret();
+
+    // sys 10: nexec(cmd) -> exitcode
+    Lbl(L_API_NEXEC);
+        Sys_Begin();
+        Mov_Ri64(RAX, NR_fork); SysCall();
+        Test_Rr64(RAX, RAX);
+        Jcc_Rel(CC_E, NL(L_NX_CHILD));
+        Mov_Rr64(RDI, RAX);
+        Lea_Rip(RSI); rip32(NL(L_NX_STATUS));
+        Xor_Rr32(RDX, RDX); Xor_Rr32(R10, R10);
+        Mov_Ri64(RAX, NR_wait4); SysCall();
+        Lea_Rip(R10); rip32(NL(L_NX_STATUS));
+        Mov_Rm32(RAX, R10, 0);
+        Shr_Ri64(RAX, 8); And_Ri64(RAX, 255);
+        Sys_End();
+        Mov_Mr64(RDI, 0, RAX); Ret();
+    Lbl(L_NX_CHILD);
+        Mov_Rm64(RDI, 12, 0);
+        Lea_Rip(R10); rip32(NL(L_NX_ARGV));
+        Lea_Rip(RAX); rip32(NL(L_NX_SH));
+        Mov_Mr64(R10, 0, RAX);
+        Lea_Rip(RAX); rip32(NL(L_NX_C));
+        Mov_Mr64(R10, 8, RAX);
+        Mov_Mr64(R10, 16, RDI);
+        Mov_Mr64Imm(R10, 24, 0);
+        Lea_Rip(RDI); rip32(NL(L_NX_SH));
+        Mov_Rr64(RSI, R10);
+        Xor_Rr32(RDX, RDX);
+        Mov_Ri64(RAX, NR_execve); SysCall();
+        Mov_Ri64(RDI, 127); Mov_Ri64(RAX, NR_exit); SysCall();
+
+    // sys 11: nsleep(ms)
+    Lbl(L_API_NSLEEP);
+        Sys_Begin();
+        Mov_Rm64(RAX, 12, 0);
+        Mov_Ri64(RCX, 1000); Xor_Rr32(RDX, RDX);
+        Div_R64(RCX);
+        Lea_Rip(R10); rip32(NL(L_TSPEC));
+        Mov_Mr64(R10, 0, RAX);
+        Mov_Ri64(R8, 1000000); Imul_Rr64(RDX, R8);
+        Mov_Mr64(R10, 8, RDX);
+        Mov_Rr64(RDI, R10); Xor_Rr32(RSI, RSI);
+        Mov_Ri64(RAX, NR_nanosleep); SysCall();
+        Sys_End();
+        Mov_Mr64(RDI, 0, RAX); Ret();
+
+    // sys 12: ntime() -> ms
+    Lbl(L_API_NTIME);
+        Sys_Begin();
+        Mov_Ri64(RDI, 1);
+        Lea_Rip(RSI); rip32(NL(L_TSPEC));
+        Mov_Ri64(RAX, NR_clock_gettime); SysCall();
+        Sys_End();
+        Lea_Rip(R10); rip32(NL(L_TSPEC));
+        Mov_Rm64(RAX, R10, 0);
+        Mov_Ri64(RCX, 1000); Imul_Rr64(RAX, RCX); Mov_Rr64(R8, RAX);
+        Mov_Rm64(RAX, R10, 8);
+        Xor_Rr32(RDX, RDX); Mov_Ri64(RCX, 1000000); Div_R64(RCX);
+        Add_Rr64(RAX, R8);
+        Sub_Ri64(RDI, 8); Mov_Mr64(RDI, 0, RAX); Ret();
+
+    // sys 13: fappend(path,ptr,len)
+    Lbl(L_API_FAPPEND);
+        Sys_Begin();
+        Mov_Rm64(RDI, 12, 16);
+        Mov_Ri64(RSI, 0x441); Mov_Ri64(RDX, 420);
+        Mov_Ri64(RAX, NR_open); SysCall();
+        Mov_Rr64(R14, RAX);
+        Mov_Rm64(RSI, 12, 8); Mov_Rm64(RDX, 12, 0);
+        Mov_Rr64(RDI, R14); Mov_Ri64(RAX, NR_write); SysCall();
+        Mov_Rr64(RDI, R14); Mov_Ri64(RAX, NR_close); SysCall();
+        Sys_End();
+        Add_Ri64(RDI, 16); Mov_Mr64(RDI, 0, RAX); Ret();
+
+    // sys 14: nlisten(port,backlog) -> fd | -errno
+    Lbl(L_API_NLISTEN);
+        Lea_Rip(R14); rip32(NL(L_WSA_ADDR));
+        Mov_Mr64Imm(R14, 0, 0); Mov_Mr64Imm(R14, 8, 0);
+        Mov_Mi8(R14, 0, 2);
+        Mov_Rm64(RAX, RDI, 8);
+        Bswap_R32(RAX); Shr_Ri64(RAX, 16);
+        Mov_Mr8(R14, 2, RAX); Shr_Ri64(RAX, 8); Mov_Mr8(R14, 3, RAX);
+        Sys_Begin();
+        Mov_Ri64(RDI, 2); Mov_Ri64(RSI, 1); Xor_Rr32(RDX, RDX);
+        Mov_Ri64(RAX, NR_socket); SysCall();
+        Test_Rr64(RAX, RAX);
+        Jcc_Rel(CC_L, NL(L_NL_FAIL));
+        Mov_Rr64(R14, RAX);
+        Lea_Rip(R10); rip32(NL(L_WSA_OPT));
+        Mov_Mr64Imm(R10, 0, 1);
+        Mov_Rr64(RDI, R14);
+        Mov_Ri64(RSI, 1); Mov_Ri64(RDX, 2); Mov_Ri64(R8, 4);
+        Mov_Ri64(RAX, NR_setsockopt); SysCall();
+        Mov_Rr64(RDI, R14);
+        Lea_Rip(RSI); rip32(NL(L_WSA_ADDR));
+        Mov_Ri64(RDX, 16); Mov_Ri64(RAX, NR_bind); SysCall();
+        Test_Rr64(RAX, RAX);
+        Jcc_Rel(CC_L, NL(L_NL_FAILFD));
+        Mov_Rr64(RDI, R14);
+        Mov_Rm64(RSI, 12, 0);
+        Mov_Ri64(RAX, NR_listen); SysCall();
+        Test_Rr64(RAX, RAX);
+        Jcc_Rel(CC_L, NL(L_NL_FAILFD));
+        Sys_End();
+        Add_Ri64(RDI, 8);
+        Mov_Mr64(RDI, 0, R14); Ret();
+    Lbl(L_NL_FAILFD);
+        Mov_Rr64(RBP, RAX);
+        Mov_Rr64(RDI, R14); Mov_Ri64(RAX, NR_close); SysCall();
+        Mov_Rr64(RAX, RBP);
+    Lbl(L_NL_FAIL);
+        Sys_End();
+        Add_Ri64(RDI, 8);
+        Mov_Mr64(RDI, 0, RAX); Ret();
+
+    // sys 15: naccept(listenfd) -> connfd | -errno
+    Lbl(L_API_NACCEPT);
+        Sys_Begin();
+        Mov_Rm64(RDI, 12, 0);
+        Xor_Rr32(RSI, RSI); Xor_Rr32(RDX, RDX);
+        Mov_Ri64(RAX, NR_accept); SysCall();
+        Test_Rr64(RAX, RAX);
+        Jcc_Rel(CC_L, NL(L_NA_FAIL));
+        Mov_Rr64(R14, RAX);
+        Lea_Rip(R10); rip32(NL(L_WSA_OPT));
+        Mov_Mr64Imm(R10, 0, 60); Mov_Mr64Imm(R10, 8, 0);
+        Mov_Rr64(RDI, R14);
+        Mov_Ri64(RSI, 1); Mov_Ri64(RDX, 20); Mov_Ri64(R8, 16);
+        Mov_Ri64(RAX, NR_setsockopt); SysCall();
+        Sys_End();
+        Mov_Mr64(RDI, 0, R14); Ret();
+    Lbl(L_NA_FAIL);
+        Sys_End();
+        Mov_Mr64(RDI, 0, RAX); Ret();
+
+    // sys 16: nargv() -> ptr
+    Lbl(L_API_NARGV);
+        Lea_Rip(RAX); rip32(NL(L_GABIRSP));
+        Mov_Rm64(RAX, RAX, 0);
+        Sub_Ri64(RDI, 8); Mov_Mr64(RDI, 0, RAX); Ret();
+
+    // sys 40: httpd_req(port) -> rr | -errno
+    Lbl(L_API_S40);
+        Lea_Rip(R14); rip32(NL(L_GLFD));
+        Mov_Rm64(R14, R14, 0);
+        Test_Rr64(R14, R14);
+        Jcc_Rel(CC_NE, NL(L_S40_ACC));
+        Lea_Rip(R14); rip32(NL(L_WSA_ADDR));
+        Mov_Mr64Imm(R14, 0, 0); Mov_Mr64Imm(R14, 8, 0);
+        Mov_Mi8(R14, 0, 2);
+        Mov_Rm64(RAX, RDI, 0);
+        Bswap_R32(RAX); Shr_Ri64(RAX, 16);
+        Mov_Mr8(R14, 2, RAX); Shr_Ri64(RAX, 8); Mov_Mr8(R14, 3, RAX);
+        Sys_Begin();
+        Mov_Ri64(RDI, 2); Mov_Ri64(RSI, 1); Xor_Rr32(RDX, RDX);
+        Mov_Ri64(RAX, NR_socket); SysCall();
+        Test_Rr64(RAX, RAX);
+        Jcc_Rel(CC_L, NL(L_S40_FAIL));
+        Mov_Rr64(R14, RAX);
+        Lea_Rip(R10); rip32(NL(L_WSA_OPT));
+        Mov_Mr64Imm(R10, 0, 1);
+        Mov_Rr64(RDI, R14);
+        Mov_Ri64(RSI, 1); Mov_Ri64(RDX, 2); Mov_Ri64(R8, 4);
+        Mov_Ri64(RAX, NR_setsockopt); SysCall();
+        Mov_Rr64(RDI, R14);
+        Lea_Rip(RSI); rip32(NL(L_WSA_ADDR));
+        Mov_Ri64(RDX, 16); Mov_Ri64(RAX, NR_bind); SysCall();
+        Test_Rr64(RAX, RAX);
+        Jcc_Rel(CC_L, NL(L_S40_FFD));
+        Mov_Rr64(RDI, R14); Mov_Ri64(RSI, 16);
+        Mov_Ri64(RAX, NR_listen); SysCall();
+        Test_Rr64(RAX, RAX);
+        Jcc_Rel(CC_L, NL(L_S40_FFD));
+        Lea_Rip(R10); rip32(NL(L_GLFD));
+        Mov_Mr64(R10, 0, R14);
+        Sys_End();
+        Jmp_Rel(NL(L_S40_ACC));
+    Lbl(L_S40_FFD);
+        Mov_Rr64(RBP, RAX);
+        Mov_Rr64(RDI, R14); Mov_Ri64(RAX, NR_close); SysCall();
+        Mov_Rr64(RAX, RBP);
+    Lbl(L_S40_FAIL);
+        Sys_End();
+        Mov_Mr64(RDI, 0, RAX); Ret();
+    Lbl(L_S40_ACC);
+        Sys_Begin();
+        Lea_Rip(RAX); rip32(NL(L_GLFD));
+        Mov_Rm64(RDI, RAX, 0);
+        Xor_Rr32(RSI, RSI); Xor_Rr32(RDX, RDX);
+        Mov_Ri64(RAX, NR_accept); SysCall();
+        Test_Rr64(RAX, RAX);
+        Jcc_Rel(CC_L, NL(L_S40_FAIL));
+        Mov_Rr64(R14, RAX);
+        Lea_Rip(R10); rip32(NL(L_GCFD));
+        Mov_Mr64(R10, 0, R14);
+        Lea_Rip(R10); rip32(NL(L_WSA_OPT));
+        Mov_Mr64Imm(R10, 0, 60); Mov_Mr64Imm(R10, 8, 0);
+        Mov_Rr64(RDI, R14);
+        Mov_Ri64(RSI, 1); Mov_Ri64(RDX, 20); Mov_Ri64(R8, 16);
+        Mov_Ri64(RAX, NR_setsockopt); SysCall();
+        Mov_Rr64(RDI, R14);
+        Lea_Rip(RSI); rip32(NL(L_S40BUF));
+        Mov_Ri64(RDX, 65536); Mov_Ri64(RAX, NR_read); SysCall();
+        Test_Rr64(RAX, RAX);
+        Jcc_Rel(CC_L, NL(L_S40_FAIL));
+        Lea_Rip(R10); rip32(NL(L_S40RR));
+        Lea_Rip(R8); rip32(NL(L_S40BUF));
+        Mov_Mr64(R10, 0, R8);
+        Mov_Mr64(R10, 8, RAX);
+        Sys_End();
+        Lea_Rip(RAX); rip32(NL(L_S40RR));
+        Mov_Mr64(RDI, 0, RAX); Ret();
+
+    // sys 41: httpd_resp(ptr,len) -> sent | -errno
+    Lbl(L_API_S41);
+        Sys_Begin();
+        Lea_Rip(R14); rip32(NL(L_GCFD));
+        Mov_Rm64(R14, R14, 0);
+        Mov_Rr64(RDI, R14);
+        Mov_Rm64(RSI, 12, 8); Mov_Rm64(RDX, 12, 0);
+        Xor_Rr32(R10, R10); Xor_Rr32(R8, R8); Xor_Rr32(R9, R9);
+        Mov_Ri64(RAX, NR_sendto); SysCall();
+        Mov_Rr64(RBP, RAX);
+        Mov_Rr64(RDI, R14); Mov_Ri64(RAX, NR_close); SysCall();
+        Mov_Rr64(RAX, RBP);
+        Sys_End();
+        Add_Ri64(RDI, 16); Mov_Mr64(RDI, 0, RAX); Ret();
+    return 0;
+}
+
+// ============================================================
+//  трансляция .nb -> x64
+// ============================================================
+int bin32(int p) { return ldb(BIN+p) | (ldb(BIN+p+1) << 8) | (ldb(BIN+p+2) << 16) | (ldb(BIN+p+3) << 24); }
+int bin64(int p) {
+    int v; int i; v = 0; i = 0;
+    while i < 8 { v = v | (ldb(BIN+p+i) << (i*8)); i = i + 1; }
+    return v;
+}
+int sgn32(int v) { if v >= 2147483648 { return v - 4294967296; } return v; }
+
+int sysname(int n) {
+    switch(n) {
+        case 0: return L_SYS_EXIT;
+        case 1: return L_API_PRINT;
+        case 2: return L_API_PINT;
+        case 3: return L_API_ALLOC;
+        case 4: return L_API_FWRITE;
+        case 5: return L_API_FREAD;
+        case 6: return L_API_NSOCKET;
+        case 7: return L_API_NSEND;
+        case 8: return L_API_NRECV;
+        case 9: return L_API_NCLOSE;
+        case 10: return L_API_NEXEC;
+        case 11: return L_API_NSLEEP;
+        case 12: return L_API_NTIME;
+        case 13: return L_API_FAPPEND;
+        case 14: return L_API_NLISTEN;
+        case 15: return L_API_NACCEPT;
+        case 16: return L_API_NARGV;
+        case 40: return L_API_S40;
+        case 41: return L_API_S41;
+        default: return L_OP_BAD;
+    }
+    return L_OP_BAD;
+}
+
+int setcc(int cc) { u8(0x0F); u8(0x90 + cc); MODRM(3, 0, 0); return 0; }
+
+int translate() {
+    int pc; int op; int v; int off; int t; int imm; int cc; int mode; int n;
+    pc = 0;
+    while pc < CSZ {
+        Lpc(pc);
+        op = ldb(BIN+CODE0 + pc);
+        if op == 0x00 { Xor_Rr32(RCX, RCX); Jmp_Rel(NL(L_API_EXIT)); pc = pc + 1; }
+        else if op == 0x01 { v = bin64(CODE0+pc+1); Mov_Ri64(RAX, v); PUSH(); pc = pc + 9; }
+        else if op == 0x02 { v = ldb(BIN+CODE0+pc+1); if v >= 128 { v = v - 256; } Mov_Ri64(RAX, v); PUSH(); pc = pc + 2; }
+        else if op == 0x03 {
+            off = bin32(CODE0+pc+1);
+            Lea_Rip(RAX); rip32(NL(L_GDATA));
+            if off != 0 { Add_Ri64(RAX, off); }
+            PUSH(); pc = pc + 5;
+        }
+        else if op == 0x04 { Add_Ri64(RDI, 8); pc = pc + 1; }
+        else if op == 0x05 { Mov_Rm64(RAX, RDI, 0); PUSH(); pc = pc + 1; }
+        else if op == 0x06 {
+            Mov_Rm64(RAX, RDI, 0); Mov_Rm64(RCX, RDI, 8);
+            Mov_Mr64(RDI, 0, RCX); Mov_Mr64(RDI, 8, RAX); pc = pc + 1;
+        }
+        else if op == 0x07 { Mov_Rm64(RAX, RDI, 8); PUSH(); pc = pc + 1; }
+        else if op == 0x10 { BINOP(); Add_Rr64(RAX, RDX); BINP(); pc = pc + 1; }
+        else if op == 0x11 { BINOP(); Sub_Rr64(RAX, RDX); BINP(); pc = pc + 1; }
+        else if op == 0x12 { BINOP(); Imul_Rr64(RAX, RDX); BINP(); pc = pc + 1; }
+        else if op == 0x13 { BINOP(); Mov_Rr64(RCX, RDX); Cqo(); Idiv_R64(RCX); BINP(); pc = pc + 1; }
+        else if op == 0x14 { BINOP(); Mov_Rr64(RCX, RDX); Cqo(); Idiv_R64(RCX); Mov_Rr64(RAX, RDX); BINP(); pc = pc + 1; }
+        else if op == 0x15 { Mov_Rm64(RAX, RDI, 0); Neg_R64(RAX); Mov_Mr64(RDI, 0, RAX); pc = pc + 1; }
+        else if op == 0x16 { BINOP(); And_Rr64(RAX, RDX); BINP(); pc = pc + 1; }
+        else if op == 0x17 { BINOP(); Or_Rr64(RAX, RDX); BINP(); pc = pc + 1; }
+        else if op == 0x18 { BINOP(); Xor_Rr64(RAX, RDX); BINP(); pc = pc + 1; }
+        else if op == 0x19 { Mov_Rm64(RAX, RDI, 0); Not_R64(RAX); Mov_Mr64(RDI, 0, RAX); pc = pc + 1; }
+        else if op == 0x1A { BINOP(); Cmp_Rr64(RAX, RDX); Setcc(CC_E);  Movzx_Rr8(RAX, RAX); BINP(); pc = pc + 1; }
+        else if op == 0x1B { BINOP(); Cmp_Rr64(RAX, RDX); Setcc(CC_NE); Movzx_Rr8(RAX, RAX); BINP(); pc = pc + 1; }
+        else if op == 0x1C { BINOP(); Cmp_Rr64(RAX, RDX); Setcc(CC_L);  Movzx_Rr8(RAX, RAX); BINP(); pc = pc + 1; }
+        else if op == 0x1D { BINOP(); Cmp_Rr64(RAX, RDX); Setcc(CC_LE); Movzx_Rr8(RAX, RAX); BINP(); pc = pc + 1; }
+        else if op == 0x1E { BINOP(); Cmp_Rr64(RAX, RDX); Setcc(CC_G);  Movzx_Rr8(RAX, RAX); BINP(); pc = pc + 1; }
+        else if op == 0x1F { BINOP(); Cmp_Rr64(RAX, RDX); Setcc(CC_GE); Movzx_Rr8(RAX, RAX); BINP(); pc = pc + 1; }
+        else if op == 0x20 { t = pc + 5 + sgn32(bin32(CODE0+pc+1)); Jmp_Rel(t); pc = pc + 5; }
+        else if op == 0x21 {
+            t = pc + 5 + sgn32(bin32(CODE0+pc+1));
+            Mov_Rm64(RAX, RDI, 0); Add_Ri64(RDI, 8);
+            Test_Rr64(RAX, RAX); Jcc_Rel(CC_E, t); pc = pc + 5;
+        }
+        else if op == 0x22 {
+            t = pc + 5 + sgn32(bin32(CODE0+pc+1));
+            Mov_Rm64(RAX, RDI, 0); Add_Ri64(RDI, 8);
+            Test_Rr64(RAX, RAX); Jcc_Rel(CC_NE, t); pc = pc + 5;
+        }
+        else if op == 0x23 { t = pc + 5 + sgn32(bin32(CODE0+pc+1)); if ldb(BIN+CODE0+t) != 0x33 { prn("BADCALL pc="); pint(pc); prn(" t="); pint(t); prn(" op="); pint(ldb(BIN+CODE0+t)); prn("\n"); } Call_Rel(t); pc = pc + 5; }
+        else if op == 0x24 { Ret(); pc = pc + 1; }
+        else if op == 0x28 { Mov_Rm64(RAX, RDI, 0); Movzx_Rm8(RCX, RAX, 0); Mov_Mr64(RDI, 0, RCX); pc = pc + 1; }
+        else if op == 0x29 { Mov_Rm64(RAX, RDI, 0); Mov_Rm64(RCX, RAX, 0); Mov_Mr64(RDI, 0, RCX); pc = pc + 1; }
+        else if op == 0x2A { Mov_Rm64(RAX, RDI, 0); Mov_Rm64(RDX, RDI, 8); Mov_Mr8(RAX, 0, RDX); Add_Ri64(RDI, 16); pc = pc + 1; }
+        else if op == 0x2B { Mov_Rm64(RAX, RDI, 0); Mov_Rm64(RDX, RDI, 8); Mov_Mr64(RAX, 0, RDX); Add_Ri64(RDI, 16); pc = pc + 1; }
+        else if op == 0x2C { Mov_Rm64(RAX, RDI, 0); Mov_Rm32(RCX, RAX, 0); Mov_Mr64(RDI, 0, RCX); pc = pc + 1; }
+        else if op == 0x2D {
+            Mov_Rm64(RAX, RDI, 0); Mov_Rm64(RDX, RDI, 8);
+            u8(0x89); u8(0x10); Add_Ri64(RDI, 16); pc = pc + 1;
+        }
+        else if op == 0x2E {
+            Mov_Rm64(RAX, RDI, 0); u8(0x0F); u8(0xB7); u8(0x08); Mov_Mr64(RDI, 0, RCX); pc = pc + 1;
+        }
+        else if op == 0x2F {
+            Mov_Rm64(RAX, RDI, 0); Mov_Rm64(RDX, RDI, 8);
+            u8(0x66); u8(0x89); u8(0x10); Add_Ri64(RDI, 16); pc = pc + 1;
+        }
+        else if op == 0x30 { n = ldb(BIN+CODE0+pc+1); Call_Rel(NL(sysname(n))); pc = pc + 2; }
+        else if op == 0x31 { BINOP(); Mov_Rr64(RCX, RDX); Shl_Rc64(RAX); BINP(); pc = pc + 1; }
+        else if op == 0x32 { BINOP(); Mov_Rr64(RCX, RDX); Shr_Rc64(RAX); BINP(); pc = pc + 1; }
+        else if op == 0x33 {
+            imm = sgn32(bin32(CODE0+pc+1));
+            Push_R64(13); Mov_Rr64(13, RDI); Sub_Ri64(RDI, imm); pc = pc + 5;
+        }
+        else if op == 0x34 {
+            imm = sgn32(bin32(CODE0+pc+1));
+            Mov_Rm64(RAX, 13, imm); PUSH(); pc = pc + 5;
+        }
+        else if op == 0x35 {
+            imm = sgn32(bin32(CODE0+pc+1));
+            Mov_Rm64(RAX, RDI, 0); Add_Ri64(RDI, 8);
+            Mov_Mr64(13, imm, RAX); pc = pc + 5;
+        }
+        else if op == 0x36 {
+            imm = sgn32(bin32(CODE0+pc+1));
+            Mov_Rr64(RDI, 13); Add_Ri64(RDI, imm); Pop_R64(13); pc = pc + 5;
+        }
+        else if op == 0x37 {
+            imm = sgn32(bin32(CODE0+pc+1));
+            disp_mode(imm, 13);
+            u8(0x49); u8(0x8D); MODRM(DM, 0, 5); emit_disp(DM, imm, 13); PUSH(); pc = pc + 5;
+        }
+        else if op == 0x38 { v = bin32(CODE0+pc+1); Mov_Ri64(RAX, v); PUSH(); pc = pc + 5; }
+        else if op >= 0x40 && op <= 0x4A { Mov_Ri32(RCX, 10); Jmp_Rel(NL(L_API_EXIT)); pc = pc + 1; }
+        else if op >= 0x50 && op <= 0x53 {
+            Mov_Rm64(RAX, RDI, 8); Mov_Rm64(RDX, RDI, 0);
+            Movq_XmmR(0, RAX); Movq_XmmR(1, RDX);
+            if op == 0x50 { Sd2(0x58, 0, 1); }
+            else if op == 0x51 { Sd2(0x5C, 0, 1); }
+            else if op == 0x52 { Sd2(0x59, 0, 1); }
+            else { Sd2(0x5E, 0, 1); }
+            Movq_RXmm(RAX, 0);
+            Add_Ri64(RDI, 8); Mov_Mr64(RDI, 0, RAX); pc = pc + 1;
+        }
+        else if op >= 0x54 && op <= 0x59 {
+            Mov_Rm64(RAX, RDI, 8); Mov_Rm64(RDX, RDI, 0);
+            Movq_XmmR(0, RAX); Movq_XmmR(1, RDX);
+            Ucomisd(0, 1);
+            mode = 0;
+            if op == 0x54 { cc = CC_E; }
+            else if op == 0x55 { cc = CC_NE; mode = 1; }
+            else if op == 0x56 { cc = CC_B; }
+            else if op == 0x57 { cc = 6; }
+            else if op == 0x58 { cc = 7; }
+            else { cc = 3; }
+            u8(0x0F); u8(0x90 + cc); MODRM(3, 0, 0);      // setcc al
+            u8(0x0F); u8(0x9B); MODRM(3, 0, 1);         // setnp cl
+            if mode == 0 { u8(0x20); u8(0xC8); }         // and al,cl
+            else { u8(0x08); u8(0xC8); }               // or al,cl
+            Movzx_Rr8(RAX, RAX);
+            Add_Ri64(RDI, 8); Mov_Mr64(RDI, 0, RAX); pc = pc + 1;
+        }
+        else if op == 0x5A {
+            Mov_Rm64(RAX, RDI, 0); Cvtsi2sd(0, RAX); Movq_RXmm(RAX, 0);
+            Mov_Mr64(RDI, 0, RAX); pc = pc + 1;
+        }
+        else if op == 0x5B {
+            Mov_Rm64(RAX, RDI, 0); Movq_XmmR(0, RAX); Cvttsd2si(RAX, 0);
+            Mov_Mr64(RDI, 0, RAX); pc = pc + 1;
+        }
+        else {
+            prn("nlx64: unknown op @pc="); pint(pc);
+            Mov_Ri32(RCX, 4); Jmp_Rel(NL(L_API_EXIT)); pc = pc + 1;
+        }
+    }
+    // край: падение за последнюю инструкцию -> exit(0)
+    Lpc(CSZ); Xor_Rr32(RCX, RCX); Jmp_Rel(NL(L_API_EXIT));
+    return 0;
+}
+
+// ============================================================
+//  main
+// ============================================================
+int hexval(int c) {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    return -1;
+}
+
+type App {
+    public static int main() {
+        int av; int argc; byte* inpath; byte* outpath;
+        int fptr; int fsz; int i; int j; int v; int hi; int lo; int skip; int bi;
+        int HDRSZ; int filesz; int memsz; int k; int t;
+        byte* e; byte* out; byte* cmd; byte* p; byte* s;
+        av = sys(16); argc = *(av);
+        if argc < 3 { prn("usage: nlx64 in.nb out"); exit(1); }
+        inpath = *(av + 16); outpath = *(av + 24);   // argv[1], argv[2]
+
+        // ---- читаем .nb и декодируем hex ----
+        fptr = fread(inpath); fsz = gsz;
+        if fptr == 0 { prn("nlx64: cannot open input"); exit(1); }
+        BIN = alloc(fsz / 2 + 16);
+        i = 0; j = 0; skip = 0; bi = 0;
+        while i < fsz {
+            v = ldb(fptr + i);
+            if skip != 0 {
+                if v == 10 { skip = 0; }
+            } else if v == 59 || v == 35 {      // ';' или '#'
+                skip = 1;
+            } else if v == 32 || v == 10 || v == 13 || v == 9 {
+                // пробельный
+            } else {
+                hi = hexval(v);
+                if hi >= 0 {
+                    i = i + 1;
+                    // пропуск пробелов внутри пары (не бывает, но)
+                    while i < fsz {
+                        v = ldb(fptr + i);
+                        if v == 32 || v == 10 || v == 13 || v == 9 { i = i + 1; }
+                        else { break; }
+                    }
+                    lo = hexval(ldb(fptr + i));
+                    if lo < 0 { prn("nlx64: bad hex"); exit(1); }
+                    stb(BIN+bi, hi * 16 + lo); bi = bi + 1;
+                } else { prn("nlx64: bad char"); pint(v); exit(1); }
+            }
+            i = i + 1;
+        }
+        if ldb(BIN) != 0x4E || ldb(BIN+1) != 0x42 { prn("nlx64: not .nb"); exit(1); }
+        CSZ = bin32(4); DSZ = bin32(8);
+        CODE0 = 12; DATA0 = 12 + CSZ;
+
+        C = alloc(4194304);
+        pcpos = alloc(CSZ * 8 + 64);
+        fixpos = alloc(8 * 200000); fixkind = alloc(8 * 200000); fixtgt = alloc(8 * 200000);
+        NFX = 0; CN = 0;
+
+        // ---- _start ----
+        Lea_Rip(R10); rip32(NL(L_GABIRSP));
+        Mov_Mr64(R10, 0, RSP);
+        Lea_Rip(RDI); rip32(NL(L_VSTACK));
+        Mov_Ri64(RAX, 0x100000);
+        Add_Rr64(RDI, RAX);
+        Xor_Rr32(RSI, RSI); Xor_Rr32(13, 13);
+        Jmp_Rel(0);                            // -> pc_0
+
+        emit_api();
+        translate();
+
+        // ---- данные: guest-data + runtime-метки ----
+        Lbl(L_GDATA);
+        i = 0; while i < DSZ { u8(ldb(BIN+DATA0 + i)); i = i + 1; }
+
+        Lbl(L_GHEAPP); u64(0);
+        Lbl(L_WSA_ADDR); i = 0; while i < 16 { u8(0); i = i + 1; }
+        Lbl(L_WSA_OPT); i = 0; while i < 16 { u8(0); i = i + 1; }
+        Lbl(L_TSPEC); i = 0; while i < 16 { u8(0); i = i + 1; }
+        Lbl(L_NX_STATUS); i = 0; while i < 8 { u8(0); i = i + 1; }
+        Lbl(L_NX_ARGV); i = 0; while i < 32 { u8(0); i = i + 1; }
+        Lbl(L_NX_SH); u8(0x2F); u8(0x62); u8(0x69); u8(0x6E); u8(0x2F); u8(0x73); u8(0x68); u8(0);
+        Lbl(L_NX_C); u8(0x2D); u8(0x63); u8(0);
+        Lbl(L_GLFD); u64(0);
+        Lbl(L_GCFD); u64(0);
+        Lbl(L_S40RR); i = 0; while i < 16 { u8(0); i = i + 1; }
+        Lbl(L_GABIRSP); u64(0);
+        while (CN & 3) != 0 { u8(0); }
+        // itobuf — 32 байта + конец
+        i = 0; while i < 32 { u8(0); i = i + 1; }
+        Lbl(L_ITOEND);
+
+        // ---- bss ----
+        BSS_TOTAL = 0;
+        bssoff[L_VSTACK] = BSS_TOTAL; BSS_TOTAL = BSS_TOTAL + 0x100000;
+        bssoff[L_HEAP] = BSS_TOTAL;   BSS_TOTAL = BSS_TOTAL + 352321536;
+        bssoff[L_S40BUF] = BSS_TOTAL; BSS_TOTAL = BSS_TOTAL + 65536;
+        lblpos[L_VSTACK] = CN + bssoff[L_VSTACK];
+        lblpos[L_HEAP] = CN + bssoff[L_HEAP];
+        lblpos[L_S40BUF] = CN + bssoff[L_S40BUF];
+
+        // ---- резолв ----
+        i = 0;
+        while i < NFX {
+            t = fixtgt[i];
+            if t >= LBL_BIT { t = lblpos[t - LBL_BIT]; } else { t = pcpos[t]; }
+            if fixkind[i] == 3 { w64at(fixpos[i], 0x400078 + t); }
+            else if fixkind[i] == 4 { stb(C+fixpos[i], (t - (fixpos[i] + 1)) & 255); }
+            else { w32at(fixpos[i], t - (fixpos[i] + 4)); }
+            i = i + 1;
+        }
+
+        // ---- ELF64 ----
+        HDRSZ = 0x78;
+        filesz = HDRSZ + CN;
+        memsz = filesz + BSS_TOTAL;
+        e = alloc(HDRSZ);
+        i = 0; while i < HDRSZ { stb(e+i, 0); i = i + 1; }
+        e[0] = 0x7F; e[1] = 0x45; e[2] = 0x4C; e[3] = 0x46;
+        e[4] = 2; e[5] = 1; e[6] = 1;
+        e16(e, 16, 2); e16(e, 18, 0x3E); e32(e, 20, 1);
+        e64(e, 24, 0x400078);              // e_entry
+        e64(e, 32, 64);                    // e_phoff
+        e16(e, 52, 64); e16(e, 54, 56); e16(e, 56, 1);
+        e32(e, 64, 1); e32(e, 68, 7);      // PT_LOAD, RWX
+        e64(e, 80, 0x400000); e64(e, 88, 0x400000);
+        e64(e, 96, filesz); e64(e, 104, memsz); e64(e, 112, 0x1000);
+
+        // заголовок + код одним fwrite
+        out = alloc(filesz + 16);
+        j = 0; i = 0; while i < HDRSZ { stb(out+j, ldb(e+i)); j = j + 1; i = i + 1; }
+        i = 0; while i < CN { stb(out+j, ldb(C+i)); j = j + 1; i = i + 1; }
+        fwrite(outpath, out, filesz);
+        // chmod +x outpath
+        cmd = alloc(1024);
+        p = cmd;
+        s = "chmod +x ";
+        while ldb(s) != 0 { stb(p, ldb(s)); p = p + 1; s = s + 1; }
+        s = outpath;
+        while ldb(s) != 0 { stb(p, ldb(s)); p = p + 1; s = s + 1; }
+        stb(p, 0);
+        sys(10, cmd);
+        return 0;
+    }
+}

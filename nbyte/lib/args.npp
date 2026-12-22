@@ -1,0 +1,63 @@
+// args.npp — модуль аргументов командной строки для n++
+// Подключение: import args;
+// nbyte-guest ABI: host кладёт командную строку в ramdisk как "in.args".
+// __arginit вызывается из __entry когда main объявлен с 2 параметрами:
+//     fn main(string[] args, string[] kwargs) { ... }
+// args     — позиционные токены (asciiz), fat-массив [count, e0..]
+// kwargs   — токены вида "name=value" (asciiz, с '=' внутри), fat-массив
+
+var __args;
+var __kws;
+
+fn __arginit() {
+    var p; p = fread("in.args");
+    __args = alloc(8); *(__args) = 0;
+    __kws = alloc(8); *(__kws) = 0;
+    if p == 0 { return 0; }
+    var sz; sz = gsz;
+    var argl; var kwl; var np; var kwp;
+    argl = alloc(65536); kwl = alloc(65536); np = 0; kwp = 0;
+    var e; var en; e = alloc(65536); en = 0;
+    var i; var s; var c; var j; var eq; var ln;
+    i = 0;
+    while i < sz {
+        while i < sz { c = ldb(p+i);
+            if c == 32 { i = i+1; continue; }
+            if c == 10 { i = i+1; continue; }
+            if c == 13 { i = i+1; continue; }
+            break; }
+        if i >= sz { break; }
+        s = i;
+        while i < sz { c = ldb(p+i);
+            if c == 32 { break; } if c == 10 { break; } if c == 13 { break; }
+            i = i+1; }
+        ln = i - s;
+        if ln == 0 { i = i+1; continue; }
+        eq = 0-1; j = s;
+        while j < i { if ldb(p+j) == 61 { eq = j; break; } j = j+1; }
+        if eq > s {
+            var start; start = e + en;
+            j = s;
+            while j < eq { stb(e+en, ldb(p+j)); en = en+1; j = j+1; }
+            stb(e+en, 61); en = en+1;
+            j = eq+1;
+            while j < i { stb(e+en, ldb(p+j)); en = en+1; j = j+1; }
+            stb(e+en, 0); en = en+1;
+            *(kwl+kwp*8) = start; kwp = kwp+1;
+        } else {
+            var p2; p2 = alloc(ln+1); j = 0;
+            while j < ln { stb(p2+j, ldb(p+s+j)); j = j+1; }
+            stb(p2+ln, 0);
+            *(argl+np*8) = p2; np = np+1;
+        }
+        if i < sz { i = i+1; }
+    }
+    var aout; var kout;
+    aout = alloc((np+1)*8); kout = alloc((kwp+1)*8);
+    *(aout) = np;
+    i = 0; while i < np { *(aout+(i+1)*8) = *(argl+i*8); i = i+1; }
+    *(kout) = kwp;
+    i = 0; while i < kwp { *(kout+(i+1)*8) = *(kwl+i*8); i = i+1; }
+    __args = aout; __kws = kout;
+    return 0;
+}

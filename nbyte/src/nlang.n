@@ -1,0 +1,192 @@
+// nlang.n — драйвер nlang: program.n -> нативный ELF (+ запуск)
+//   nlang prog.n        build + run
+//   nlang prog.n -b     только билд
+//   nlang prog.npp ...  n++ путь (npp вместо nvmc)
+// Инструменты: /usr/lib/nlang/{nvmc,npp,asm,nlx64} — фиксированные
+// имена in.n(in.npp)/outx.nbt/in.nbt/out.nb в рабочей директории.
+
+int gsz;
+
+int slen_(byte* s) { int i; i = 0; while ldb(s+i) != 0 { i = i + 1; } return i; }
+int eqs_(byte* a, byte* b) {
+    int i; i = 0;
+    while ldb(a+i) != 0 {
+        if ldb(a+i) != ldb(b+i) { return 0; }
+        i = i + 1;
+    }
+    if ldb(b+i) != 0 { return 0; }
+    return 1;
+}
+int cpy_(byte* d, byte* s) { int i; i = 0; while ldb(s+i) != 0 { stb(d+i, ldb(s+i)); i = i + 1; } stb(d+i, 0); return i; }
+int cat_(byte* d, byte* s) { int n; n = slen_(d); return n + cpy_(d+n, s); }
+
+// прочитать файл целиком (или 0)
+int rd_(byte* path) { int p; p = fread(path); return p; }
+
+
+// найти libdir для каталога бинаря dir (asciiz, без слэша в конце):
+//   dir/../lib/nlang/nvmc читается -> out = "dir/../lib/nlang/"  (пакет)
+//   dir/nvmc читается             -> out = "dir/"               (плоско)
+// return 1 если нашли
+int findlib(byte* dir, byte* out) {
+    byte* t; t = alloc(2048);
+    cpy_(t, dir); cat_(t, "/../lib/nlang/nvmc");
+    if fread(t) != 0 { cpy_(out, dir); cat_(out, "/../lib/nlang/"); return 1; }
+    cpy_(t, dir); cat_(t, "/nvmc");
+    if fread(t) != 0 { cpy_(out, dir); cat_(out, "/"); return 1; }
+    return 0;
+}
+
+type App {
+    public static int main() {
+        int av; int argc; byte* src; byte* arg2; byte* c1;
+        int buildonly; int isnpp; int n; int i; int rc; int t; int ti;
+        int a; int b; int c; int haslash;
+        byte* argv0; byte* lib; int envp; int ei; byte* ep;
+        int j; int k; int m; int found; byte* pv;
+        byte* work; byte* cmd; byte* out; byte* dstname; byte* tb;
+        byte* indata; byte* indst; byte* sdir;
+        av = sys(16); argc = *(av);
+        if argc < 2 { prn("usage: nlang prog.n [-b]\n"); exit(1); }
+        src = *(av + 16);                      // argv[1]
+        buildonly = 0;
+        if argc > 2 { arg2 = *(av + 24); if eqs_(arg2, "-b") != 0 { buildonly = 1; } }
+
+        // libdir: каталог бинаря -> dir/../lib/nlang/ (пакет) или dir/ (плоско)
+        // argv0: "/x/bin/nlang" -> /x/bin     | "bin/nlang" -> $PWD/bin
+        //        "nlang" -> ищем nlang в PATH | не нашли -> /usr/lib/nlang/
+        argv0 = *(av + 8);
+        lib = alloc(1024); sdir = alloc(1024);
+        i = slen_(argv0); n = i; found = 0;
+        while i > 0 { if ldb(argv0+i-1) == 47 { break; } i = i - 1; }
+        envp = av + 16 + argc*8;
+        if i == 0 {
+            // голое имя — ищем nlang в PATH
+            ei = 0; ep = *(envp + ei*8);
+            while ep != 0 && found == 0 {
+                if ldb(ep) == 80 && ldb(ep+1) == 65 && ldb(ep+2) == 84 && ldb(ep+3) == 72 && ldb(ep+4) == 61 {
+                    pv = ep + 5; j = 0;
+                    while ldb(pv+j) != 0 && found == 0 {
+                        k = j; while ldb(pv+k) != 0 && ldb(pv+k) != 58 { k = k + 1; }
+                        m = 0; while j + m < k { stb(sdir+m, ldb(pv+j+m)); m = m + 1; }
+                        stb(sdir+m, 0);
+                        cpy_(lib, sdir); cat_(lib, "/nlang");
+                        if fread(lib) != 0 { found = findlib(sdir, lib); }
+                        j = k + 1;
+                    }
+                }
+                ei = ei + 1; ep = *(envp + ei*8);
+            }
+        } else {
+            // dir = [PWD + "/"] + dirname(argv0)
+            if ldb(argv0) != 47 {
+                ei = 0; ep = *(envp + ei*8);
+                while ep != 0 {
+                    if ldb(ep) == 80 && ldb(ep+1) == 87 && ldb(ep+2) == 68 && ldb(ep+3) == 61 {
+                        cpy_(sdir, ep+4); cat_(sdir, "/"); break;
+                    }
+                    ei = ei + 1; ep = *(envp + ei*8);
+                }
+            }
+            m = slen_(sdir); j = 0;
+            while j + 1 < i { stb(sdir+m+j, ldb(argv0+j)); j = j + 1; }
+            stb(sdir+m+j, 0);
+            found = findlib(sdir, lib);
+        }
+        if found == 0 {
+            if i == 0 { cpy_(lib, "/usr/lib/nlang/"); }
+            else { cpy_(lib, sdir); cat_(lib, "/../lib/nlang/"); }
+        }
+
+        // .npp?
+        isnpp = 0; n = slen_(src);
+        if n > 4 {
+            if ldb(src+n-4) == 46 && ldb(src+n-3) == 110 && ldb(src+n-2) == 112 && ldb(src+n-1) == 112 { isnpp = 1; }
+        }
+
+        // рабочая директория /tmp/nlang-<ms>
+        work = alloc(1024); cmd = alloc(4096); out = alloc(1024); dstname = alloc(1024);
+        // имя выходного файла = путь src без расширения
+        cpy_(dstname, src);
+        if n > 2 {
+            if ldb(dstname+n-2) == 46 { stb(dstname+n-2, 0); }
+        }
+        if n > 4 {
+            if ldb(dstname+n-4) == 46 && isnpp != 0 { stb(dstname+n-4, 0); }
+        }
+        cpy_(work, "/tmp/nlang-");
+        t = sys(12);
+        // itoa
+        tb = alloc(32); ti = 0;
+        if t == 0 { stb(tb, 48); ti = 1; }
+        while t != 0 {
+            stb(tb+ti, 48 + (t % 10)); ti = ti + 1; t = t / 10;
+        }
+        // реверс
+        a = 0; b = ti - 1;
+        while a < b { c = ldb(tb+a); stb(tb+a, ldb(tb+b)); stb(tb+b, c); a = a + 1; b = b - 1; }
+        stb(tb+ti, 0);
+        cat_(work, tb);
+
+        // mkdir
+        cpy_(cmd, "mkdir -p "); cat_(cmd, work);
+        sys(10, cmd);
+
+        // источник -> work/in.n или in.npp
+        indata = rd_(src);
+        if indata == 0 { prn("nlang: cannot read "); sys(1, src, slen_(src)); prn("\n"); exit(1); }
+        indst = alloc(1024);
+        cpy_(indst, work);
+        if isnpp != 0 { cat_(indst, "/in.npp"); } else { cat_(indst, "/in.n"); }
+        fwrite(indst, indata, gsz);
+
+        // srcdir = dirname(src) или "."
+        sdir = alloc(1024);
+        cpy_(sdir, src);
+        i = slen_(sdir);
+        while i > 0 { if ldb(sdir+i-1) == 47 { break; } i = i - 1; }
+        if i == 0 { cpy_(sdir, "."); }
+        if i == 1 { stb(sdir+1, 0); }
+        if i > 1 { stb(sdir+i-1, 0); }
+
+        // stdlib -> work (юзерские файлы могут перекрыть её ниже)
+        cpy_(cmd, "cp \""); cat_(cmd, lib); cat_(cmd, "std/\"* \"");
+        cat_(cmd, work); cat_(cmd, "/\" 2>/dev/null; true");
+        sys(10, cmd);
+        // исходники проекта -> work: верхний уровень + dir/* (формы import),
+        // НЕ рекурсивно — иначе find утянет всё дерево cwd
+        cpy_(cmd, "(cd \""); cat_(cmd, sdir); cat_(cmd, "\" && cp -f *.n *.npp \"");
+        cat_(cmd, work); cat_(cmd, "/\" 2>/dev/null; for d in */; do mkdir -p \"");
+        cat_(cmd, work); cat_(cmd, "/$d\" && cp -f \"$d\"*.n \"$d\"*.npp \"");
+        cat_(cmd, work); cat_(cmd, "/$d/\" 2>/dev/null; done); true");
+        sys(10, cmd);
+
+        // цепочка: cd work && tool && cp outx.nbt in.nbt && asm && nlx64 out.nb out
+        cpy_(cmd, "cd \""); cat_(cmd, work); cat_(cmd, "\"");
+        if isnpp != 0 {
+            cat_(cmd, " && \""); cat_(cmd, lib); cat_(cmd, "npp\"");
+        } else {
+            cat_(cmd, " && \""); cat_(cmd, lib); cat_(cmd, "nvmc\"");
+        }
+        cat_(cmd, " && cp outx.nbt in.nbt && \""); cat_(cmd, lib); cat_(cmd, "asm\"");
+        cat_(cmd, " && \""); cat_(cmd, lib); cat_(cmd, "nlx64\" out.nb out && chmod +x out");
+        rc = sys(10, cmd);
+        if rc != 0 { prn("nlang: build failed\n"); exit(rc); }
+
+        // out -> ./<dstname>
+        cpy_(cmd, "cp \""); cat_(cmd, work); cat_(cmd, "/out\" \""); cat_(cmd, dstname); cat_(cmd, "\"");
+        sys(10, cmd);
+        if buildonly != 0 { prn("nlang: -> "); sys(1, dstname, slen_(dstname)); prn("\n"); }
+
+        if buildonly == 0 {
+            // исполнение: без '/' в пути -> ./dstname
+            i = 0; haslash = 0;
+            while ldb(dstname+i) != 0 { if ldb(dstname+i) == 47 { haslash = 1; } i = i + 1; }
+            if haslash == 0 { cpy_(cmd, "\"./"); }
+            else { cpy_(cmd, "\""); }
+            cat_(cmd, dstname); cat_(cmd, "\"");
+            sys(10, cmd);
+        }
+        return 0;
+    }
+}

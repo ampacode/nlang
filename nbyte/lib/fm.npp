@@ -1,0 +1,87 @@
+// fm.npp — float-математика n++: корни, округление, клампы.
+//
+// float в n++ — f64 в qword; литерал `2.5`, арифметика через
+// SSE-опкоды (fadd/fmul/...). Параметры объявлять `(x : float)`,
+// иначе биты прочитаются как int.
+//
+// Хранение float в памяти: НЕ `*(p)=f` (срежет дробную часть
+// через f2i) — только fstow/fldw со шкалой 2^20 (~5 знаков).
+
+let FSC = 1048576.0
+
+// fstow p f — записать float в qword-слот (scaled-int)
+let fstow p (f : float) = *(p) = f * FSC
+
+// fldw p — прочитать float из qword-слота
+let fldw p = (*(p) + 0.0) / FSC
+
+// fsqrt — sqrt(f64): стартовое приближение + 12 итераций Ньютона
+let fsqrt (a : float) =
+    let x = a * 0.5
+    if a < 1.0
+        x = 1.0
+    x = (x + a / x) * 0.5
+    x = (x + a / x) * 0.5
+    x = (x + a / x) * 0.5
+    x = (x + a / x) * 0.5
+    x = (x + a / x) * 0.5
+    x = (x + a / x) * 0.5
+    x = (x + a / x) * 0.5
+    x = (x + a / x) * 0.5
+    x = (x + a / x) * 0.5
+    x = (x + a / x) * 0.5
+    x = (x + a / x) * 0.5
+    x = (x + a / x) * 0.5
+    x
+
+let fabs (a : float) =
+    let r = a
+    if a < 0.0
+        r = 0.0 - a
+    r
+
+// ffloor — вниз до целого (float)
+// NB: `int i = a`, не `let i = a` — let наследует float-тип,
+// и f2i-усечение не случится (ловушка: let копирует тип выражения).
+let ffloor (a : float) =
+    int i = a                    // f2i: усечение к нулю
+    let f = i + 0.0
+    if a < f
+        f = f - 1.0
+    f
+
+// fract — дробная часть в [0,1): тайлинг текстур
+let fract (a : float) = a - ffloor(a)
+
+let fmin (a : float) (b : float) =
+    let r = a
+    if b < a
+        r = b
+    r
+
+let fmax (a : float) (b : float) =
+    let r = a
+    if b > a
+        r = b
+    r
+
+let fclamp (a : float) (lo : float) (hi : float) =
+    fmin(fmax(a, lo), hi)
+
+// fpow2 — приближённый pow(a, 0.45) для гамма-коррекции:
+// через sqrt: a^0.45 ≈ sqrt(sqrt(a))^1.8 — упрощённо sqrt.
+let fgamma (a : float) =
+    let c = fclamp(a, 0.0, 1.0)
+    fsqrt(c)
+
+// fsin — Taylor на [-pi,pi] (редукция через ffloor)
+let PIH = 3.14159265
+let fsin (a : float) =
+    let k = a / 6.2831853
+    let kk = k - ffloor(k + 0.5)
+    let x = kk * 6.2831853
+    let x2 = x * x
+    x * (1.0 - x2 / 6.0 + x2 * x2 / 120.0 - x2 * x2 * x2 / 5040.0 + x2 * x2 * x2 * x2 / 362880.0 - x2 * x2 * x2 * x2 * x2 / 39916800.0 + x2 * x2 * x2 * x2 * x2 * x2 / 6227020800.0)
+
+// fcos — через сдвиг на pi/2
+let fcos (a : float) = fsin(a + PIH * 0.5)

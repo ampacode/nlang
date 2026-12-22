@@ -1,0 +1,148 @@
+// zipfile — генерация ZIP/APK (store-only, метод 0) на n++ (fn-стиль).
+// Раскладка local header (+30): sig 02014b50 ver20 flags0 method0
+//   time0 date0 crc csize usize nlen xlen name xdata data
+//   data ALIGNUP(4) относительно начала zip (APK alignment)
+// CD (+46): sig 02014b50 ver20 ver20 flags0 method0 time0 date0
+//   crc csize usize nlen xlen0 clen0 dsk0 iattr0 xattr lho name
+// EOCD (+22): sig 06054b50 dsk0 cd0 n n cdlen cdoff clen0
+// Структура: [0]=Buf-буфер [8]=nentries [16]=names [24]=ptrs
+//   [32]=lens [40]=aligns [48]=lho's [56]=crcs
+// Зависимости: buf.
+
+import buf;
+
+let ZEMAX = 128                  // макс. файлов в zip
+
+fn zip_new() {
+    int z = alloc(64);
+    *(z)      = buf_new(8 * 1024 * 1024);
+    *(z + 8)  = 0;
+    *(z + 16) = alloc(ZEMAX * 8);
+    *(z + 24) = alloc(ZEMAX * 8);
+    *(z + 32) = alloc(ZEMAX * 8);
+    *(z + 40) = alloc(ZEMAX * 8);
+    *(z + 48) = alloc(ZEMAX * 8);
+    *(z + 56) = alloc(ZEMAX * 8);
+    return z;
+}
+
+// pad для entry e: data_off = at + 30 + nlen → align up to al
+fn zip_align_for(int z, int e) {
+    int b = *(z);
+    int name = *(*(z + 16) + e * 8);
+    int nlen = 0;
+    while ldb(name + nlen) != 0 { nlen = nlen + 1; }
+    int data_off = *(b + 8) + 30 + nlen;
+    int al = *(*(z + 40) + e * 8);
+    if al > 1 {
+        return (al - (data_off % al)) % al;
+    }
+    return 0;
+}
+
+// add(name, ptr, len, align)
+fn zip_add(int z, int name, int ptr, int len, int align) {
+    int n = *(z + 8);
+    *(*(z + 16) + n * 8) = name;
+    *(*(z + 24) + n * 8) = ptr;
+    *(*(z + 32) + n * 8) = len;
+    *(*(z + 40) + n * 8) = align;
+    *(z + 8) = n + 1;
+    return 0;
+}
+
+fn zip_crc32(int ptr, int len) {
+    // таблица полиномов строится на лету — 256*len итераций,
+    // для APK ~MB данных терпимо
+    int c = 0xFFFFFFFF;
+    int i = 0;
+    while i < len {
+        c = c ^ ldb(ptr + i);
+        int j = 0;
+        while j < 8 {
+            if c & 1 { c = (c >> 1) ^ 0xEDB88320; }
+            else     { c = c >> 1; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return c ^ 0xFFFFFFFF;
+}
+
+// local headers + data (вызывается ПЕРЕД postamble — файлы в конце)
+fn zip_emit_locals(int z) {
+    int b = *(z);
+    int e = 0;
+    while e < *(z + 8) {
+        *(*(z + 48) + e * 8) = *(b + 8);          // local header offset
+        int name = *(*(z + 16) + e * 8);
+        int ptr  = *(*(z + 24) + e * 8);
+        int len  = *(*(z + 32) + e * 8);
+        int crc  = zip_crc32(ptr, len);
+        *(*(z + 56) + e * 8) = crc;
+        int nlen = 0;
+        while ldb(name + nlen) != 0 { nlen = nlen + 1; }
+        int pad = zip_align_for(z, e);
+        buf_i32(b, 0x04034b50);
+        buf_i16(b, 20);                            // ver needed
+        buf_i16(b, 0);                             // flags
+        buf_i16(b, 0);                             // method store
+        buf_i16(b, 0); buf_i16(b, 0);              // time/date
+        buf_i32(b, crc);
+        buf_i32(b, len); buf_i32(b, len);
+        buf_i16(b, nlen);
+        buf_i16(b, pad);
+        buf_bytes(b, name, nlen);
+        buf_zeros(b, pad);
+        buf_bytes(b, ptr, len);
+        e = e + 1;
+    }
+    return 0;
+}
+
+// Central Directory + EOCD → в buf b (для подписи — записывается
+// ПОСЛЕ signing block; b — тот же или новый буфер, содержит locals)
+fn zip_emit_cd_into(int z, int b) {
+    int cd_off = *(b + 8);
+    int e = 0;
+    while e < *(z + 8) {
+        int name = *(*(z + 16) + e * 8);
+        int len  = *(*(z + 32) + e * 8);
+        int crc  = *(*(z + 56) + e * 8);
+        int lho  = *(*(z + 48) + e * 8);
+        int nlen = 0;
+        while ldb(name + nlen) != 0 { nlen = nlen + 1; }
+        buf_i32(b, 0x02014b50);
+        buf_i16(b, 20); buf_i16(b, 20);
+        buf_i16(b, 0); buf_i16(b, 0);
+        buf_i16(b, 0); buf_i16(b, 0);
+        buf_i32(b, crc);
+        buf_i32(b, len); buf_i32(b, len);
+        buf_i16(b, nlen); buf_i16(b, 0); buf_i16(b, 0);
+        buf_i16(b, 0); buf_i16(b, 0);
+        buf_i32(b, 0); buf_i32(b, lho);
+        buf_bytes(b, name, nlen);
+        e = e + 1;
+    }
+    return cd_off;
+}
+
+fn zip_eocd_into(int z, int b, int cd_off) {
+    int cd_len = *(b + 8) - cd_off;
+    buf_i32(b, 0x06054b50);
+    buf_i16(b, 0); buf_i16(b, 0);
+    buf_i16(b, *(z + 8)); buf_i16(b, *(z + 8));
+    buf_i32(b, cd_len);
+    buf_i32(b, cd_off);
+    buf_i16(b, 0);
+    return 0;
+}
+
+// zip_save(z, "out.zip") — неподписанный zip
+fn zip_save(int z, int path) {
+    int b = *(z);
+    zip_emit_locals(z);
+    int cd_off = zip_emit_cd_into(z, b);
+    zip_eocd_into(z, b, cd_off);
+    return buf_save(b, path);
+}

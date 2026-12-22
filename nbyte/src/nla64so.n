@@ -1,0 +1,2828 @@
+// nla64so.n — .nb -> нативный aarch64 ET_DYN .so для Android NativeActivity.
+// Порт gen_nla64so.sh + a64.sh + v2emit.sh на n.
+// Запуск: nla64so in.nb out.so [FBW FBH]
+//
+// Слои:
+//   Emit — буфер кода, метки, фиксапы, инструкции aarch64 (порт a64.sh)
+//   IMap — int->int хеш-таблица (JT-анализ, промоушн)
+//   VSt  — виртуальный регистровый стек v2 (порт v2emit.sh)
+//   Api  — api_*-заглушки: NativeActivity + sys-примитивы + EGL/GLES2
+//   App  — dynmeta, ELF-writer, driver
+
+// ---------- регистры ----------
+const int X0=0; const int X1=1; const int X2=2; const int X3=3;
+const int X4=4; const int X5=5; const int X6=6; const int X7=7;
+const int X8=8; const int X9=9; const int X10=10; const int X11=11;
+const int X12=12; const int X13=13; const int X14=14; const int X15=15;
+const int X16=16; const int X17=17; const int X19=19; const int X20=20;
+const int X21=21; const int X22=22; const int X23=23; const int X24=24;
+const int X25=25; const int X26=26; const int X27=27; const int X28=28;
+const int XSP=31; const int XZR=31; const int XLR=30;
+
+const int CC_EQ=0; const int CC_NE=1; const int CC_CS=2; const int CC_CC=3;
+const int CC_MI=4; const int CC_PL=5; const int CC_VS=6; const int CC_VC=7;
+const int CC_HI=8; const int CC_LS=9; const int CC_GE=10; const int CC_LT=11;
+const int CC_GT=12; const int CC_LE=13; const int CC_AL=14;
+
+// arm64 linux syscall numbers
+const int NR_read=63; const int NR_write=64; const int NR_openat=56;
+const int NR_close=57; const int NR_lseek=62; const int NR_nanosleep=101;
+const int NR_socket=198; const int NR_bind=200; const int NR_listen=201;
+const int NR_accept=202; const int NR_connect=203; const int NR_sendto=206;
+const int NR_setsockopt=208; const int NR_clock_gettime=113;
+const int NR_clone=220; const int NR_execve=221; const int NR_wait4=260;
+const int NR_exit_group=94;
+
+// ---------- именованные метки (id -> lblpos) ----------
+const int L_dynsec=0;   const int L_dynsym=1;   const int L_dthash=2;
+const int L_relaplt=3;  const int L_dynstr=4;
+const int L_onCreate=5;
+const int L_cb_wincreate=6;   const int L_cw_nofile=7;
+const int L_cb_windestroy=8;  const int L_cb_iqcreate=9;
+const int L_cb_iqdestroy=10;  const int L_ev_write=11;
+const int L_ev_no=12;         const int L_cb_destroy=13;
+const int L_worker_entry=14;
+const int L_api_exit0=15; const int L_api_exit=16;
+const int L_op_bad=17;    const int L_op_hw=18;
+const int L_sys_exit=19;
+const int L_api_print=20; const int L_ap_skip=21; const int L_ap_have=22;
+const int L_ap_gl=23;     const int L_ap_blit=24; const int L_ap_lockok=25;
+const int L_ap_nodbg=26;  const int L_ap_b=27;    const int L_ap_row=28;
+const int L_ap_px=29;     const int L_ap_nodbg2=30; const int L_ap_pop=31;
+const int L_egl_init=32;  const int L_ei_fail=33;
+const int L_ei_tupl=34;   const int L_ei_tupn=35; const int L_ei_tupd=36;
+const int L_gl_texparam=37; const int L_tex_upload=38;
+const int L_gl_present=39;
+const int L_gp_m1=40; const int L_gp_m2=41; const int L_gp_ql=42;
+const int L_gp_qd=43; const int L_gp_nm=44; const int L_gp_m3=45;
+const int L_gp_m4=46;
+const int L_vx0lo=47; const int L_vx0ok=48; const int L_vy0lo=49;
+const int L_vy0ok=50; const int L_vx1lo=51; const int L_vx1ok=52;
+const int L_vy1lo=53; const int L_vy1ok=54; const int L_vx2lo=55;
+const int L_vx2ok=56; const int L_vy2lo=57; const int L_vy2ok=58;
+const int L_vx3lo=59; const int L_vx3ok=60; const int L_vy3lo=61;
+const int L_vy3ok=62;
+const int L_api_gquads=63; const int L_api_gtex=64; const int L_gt_done=65;
+const int L_api_gok=66;   const int L_gok0=67;    const int L_gokd=68;
+const int L_api_gtexp=69;
+const int L_api_alloc=70; const int L_al_have=71;
+const int L_api_fwrite=72; const int L_fw_fail=73;
+const int L_api_fread=74; const int L_fr_hp=75;  const int L_fr_fail=76;
+const int L_api_nsocket=77; const int L_ns_fail=78;
+const int L_api_nsend=79;
+const int L_api_nrecv=80; const int L_ar_fin=81;
+const int L_ar_loop=82;   const int L_ar_finev=83;
+const int L_api_nclose=84;
+const int L_api_nexec=85; const int L_nx_child=86;
+const int L_api_nsleep=87;
+const int L_api_ntime=88;
+const int L_api_fappend=89; const int L_fa_fail=90;
+const int L_api_nlisten=91; const int L_nl_fail=92;
+const int L_api_naccept=93; const int L_na_fail=94;
+const int L_api_nargv=95;
+const int L_api_pint=96;      // sys 2 — в bash не эмитится (dead ref)
+const int L_got=97;
+const int L_gdata=98;
+const int L_g_heapp=99;   const int L_gsz=100;
+const int L_g_activity=101; const int L_g_tid=102;
+const int L_g_window=103; const int L_g_iq=104;
+const int L_ev_slot=105;  const int L_nr_state=106;
+const int L_wbuf=107;     const int L_wsa_addr=108;
+const int L_wsa_opt=109;  const int L_tspec=110;
+const int L_nx_status=111; const int L_nx_argv=112;
+const int L_nx_sh=113;    const int L_nx_c=114;
+const int L_g_abirsp=115;
+const int L_g_dbg=116;    const int L_g_dbg2=117; const int L_g_dbg3=118;
+const int L_dbg_nowin=119; const int L_dbg_events=120;
+const int L_dbg_evbuf=121; const int L_g_frames=122; const int L_dbg_fb=123;
+const int L_g_eglok=124;  const int L_g_m1=125; const int L_g_m2=126;
+const int L_g_m3=127;     const int L_g_m4=128;
+const int L_g_dpy=129;    const int L_g_cfg=130; const int L_g_surf=131;
+const int L_g_ctx=132;    const int L_g_ncfg=133; const int L_g_prog=134;
+const int L_g_shv=135;    const int L_g_shf=136;
+const int L_g_locp=137;   const int L_g_loct=138; const int L_g_locs=139;
+const int L_g_tex0=140;   const int L_g_qptr=141; const int L_g_qn=142;
+const int L_sh_pptr=143;
+const int L_g_texp=144;   const int L_g_texwh=145; const int L_g_texh=146;
+const int L_vpos=147;     const int L_vpos2=148; const int L_vuv=149;
+const int L_vsh=150;      const int L_vsh2=151;
+const int L_egl_at=152;   const int L_ctx_at=153;
+const int L_vs_src=154;   const int L_fs_src=155;
+const int L_nm_ap=156;    const int L_nm_at=157; const int L_nm_as=158;
+const int L_nm_utx=159;
+const int L_texblob=160;
+const int L_dbg_frames=161; const int L_dbg_path=162; const int L_dbg_win=163;
+const int L_itobuf=164;   const int L_itobuf_end=165;
+const int L_vstack=166;   const int L_thrstack=167; const int L_heap=168;
+const int L_ar_attach=169; const int L_ar_queue_attached=170;
+const int L_g_looper=171; const int L_g_iq_attached=172;
+// plt_<i> = L_PLT0+i, got_<i> = L_GOT0+i  (i = 0..NIMP-1)
+const int L_PLT0=192; const int L_GOT0=256;
+const int NLBL=512;
+
+// ---------- Emit: буфер + метки + фиксапы + инструкции ----------
+byte* C;      int CN;                 // выходной код
+int* PORD; int* GORD; int PNORD; int GNORD;   // порядок итерации как у bash-хэша
+int* pcpos;   int* lblpos;            // метки -> позиция (lblpos=-1: unset)
+int* fixpos;  int* fixkind;  int* fixtgt;  int NFX;
+int* bssoff;  int BSS_TOTAL;
+
+// fixkind: 1=b26 2=c19 3=cbz19 4=abs64 5=mov64 6=adrp 7=addlo12 8=ldrlo12
+
+int pos() { return CN; }
+int Lbl(int id) { lblpos[id] = CN; return 0; }
+int Lpc(int pc) { pcpos[pc] = CN; return 0; }
+int Bss_Label(int id, int sz) { bssoff[id] = BSS_TOTAL; BSS_TOTAL = BSS_TOTAL + sz; return 0; }
+
+int u8(int v)  { stb(C+CN, v & 255); CN = CN + 1; return v; }
+int u32(int v) { int i; i = 0; while i < 4 { stb(C+CN, (v >> (i*8)) & 255); CN = CN+1; i = i+1; } return v; }
+int u64(int v) { int i; i = 0; while i < 8 { stb(C+CN, (v >> (i*8)) & 255); CN = CN+1; i = i+1; } return v; }
+int u16z(int v) { int i; i = 0; while i < 2 { stb(C+CN, (v >> (i*8)) & 255); CN = CN+1; i = i+1; } return v; }
+int getw(int p) { return ldb(C+p) | (ldb(C+p+1) << 8) | (ldb(C+p+2) << 16) | (ldb(C+p+3) << 24); }
+int putw(int p, int v) { int i; i = 0; while i < 4 { stb(C+p+i, (v >> (i*8)) & 255); i = i+1; } return v; }
+int putb64(int p, int v) { int i; i = 0; while i < 8 { stb(C+p+i, (v >> (i*8)) & 255); i = i+1; } return v; }
+int putb32(int p, int v) { int i; i = 0; while i < 4 { stb(C+p+i, (v >> (i*8)) & 255); i = i+1; } return v; }
+
+int EmStr(byte* s) { while ldb(s) != 0 { u8(ldb(s)); s = s + 1; } u8(0); return 0; }
+
+// буферные эмиттеры (ELF-заголовок в `out`)
+int e16(byte* b, int p, int v) { stb(b+p, v & 255); stb(b+p+1, (v >> 8) & 255); return v; }
+int e32(byte* b, int p, int v) { int i; i = 0; while i < 4 { stb(b+p+i, (v >> (i*8)) & 255); i = i+1; } return v; }
+int e64(byte* b, int p, int v) { int i; i = 0; while i < 8 { stb(b+p+i, (v >> (i*8)) & 255); i = i+1; } return v; }
+
+// ---------- фиксапы ----------
+int fix(int kind, int tgt) { fixpos[NFX] = CN; fixkind[NFX] = kind; fixtgt[NFX] = tgt; NFX = NFX+1; return 0; }
+int LBLBIT() { return 1099511627776; }        // 1<<40: именованная метка
+int NL(int id) { return 1099511627776 + id; }
+int Abs64(int t) { fix(4, t); u64(0); return 0; }
+
+// ---------- moves / константы ----------
+int Movz64(int rd, int imm16, int hw) { u32(0xD2800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | rd); return 0; }
+int Movk64(int rd, int imm16, int hw) { u32(0xF2800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | rd); return 0; }
+int Mov_Imm64(int rd, int v) {
+    int i; int h;
+    Movz64(rd, v & 0xFFFF, 0);
+    i = 1; while i < 4 { h = (v >> (i*16)) & 0xFFFF; if h != 0 { Movk64(rd, h, i); } i = i + 1; }
+    return 0;
+}
+int Mov_Label(int rd, int t) {              // PIC: adrp+add
+    fix(6, t); u32(0x90000000 | rd);
+    fix(7, t); u32(0x91000000 | (rd << 5) | rd);
+    return 0;
+}
+int Mov_Reg(int rd, int rm) { u32(0xAA0003E0 | (rm << 16) | rd); return 0; }
+int Neg(int rd, int rm)     { u32(0xCB0003E0 | (rm << 16) | rd); return 0; }
+int Mvn(int rd, int rm)     { u32(0xAA2003E0 | (rm << 16) | rd); return 0; }
+int Sxtw(int rd, int rn)    { u32(0x93407C00 | (rn << 5) | rd); return 0; }
+int Sxtb(int rd, int rn)    { u32(0x93401C00 | (rn << 5) | rd); return 0; }
+
+// ---------- add/sub и логика ----------
+int Add_Imm(int rd, int rn, int i12) { u32(0x91000000 | ((i12 & 0xFFF) << 10) | (rn << 5) | rd); return 0; }
+int Sub_Imm(int rd, int rn, int i12) { u32(0xD1000000 | ((i12 & 0xFFF) << 10) | (rn << 5) | rd); return 0; }
+int Add_Reg(int rd, int rn, int rm)  { u32(0x8B000000 | (rm << 16) | (rn << 5) | rd); return 0; }
+int Sub_Reg(int rd, int rn, int rm)  { u32(0xCB000000 | (rm << 16) | (rn << 5) | rd); return 0; }
+int Add_Shl(int rd, int rn, int rm, int sh) { u32(0x8B000000 | (rm << 16) | ((sh & 63) << 10) | (rn << 5) | rd); return 0; }
+int And_Reg(int rd, int rn, int rm)  { u32(0x8A000000 | (rm << 16) | (rn << 5) | rd); return 0; }
+int Orr_Reg(int rd, int rn, int rm)  { u32(0xAA000000 | (rm << 16) | (rn << 5) | rd); return 0; }
+int Eor_Reg(int rd, int rn, int rm)  { u32(0xCA000000 | (rm << 16) | (rn << 5) | rd); return 0; }
+int Cmp(int rn, int rm)     { u32(0xEB00001F | (rm << 16) | (rn << 5)); return 0; }
+int Cmp_Imm(int rn, int i12) { u32(0xF100001F | ((i12 & 0xFFF) << 10) | (rn << 5)); return 0; }
+int Tst_Reg(int rn, int rm) { u32(0xEA00001F | (rm << 16) | (rn << 5)); return 0; }
+int AddI64(int rd, int v) {
+    if v >= 0 && v <= 4095 { Add_Imm(rd, rd, v); }
+    else if v < 0 && v >= -4095 { Sub_Imm(rd, rd, 0 - v); }
+    else { Mov_Imm64(X11, v); Add_Reg(rd, rd, X11); }
+    return 0;
+}
+
+// ---------- mul/div/shifts ----------
+int Mul(int rd, int rn, int rm)  { u32(0x9B007C00 | (rm << 16) | (rn << 5) | rd); return 0; }
+int Sdiv(int rd, int rn, int rm) { u32(0x9AC00C00 | (rm << 16) | (rn << 5) | rd); return 0; }
+int Udiv(int rd, int rn, int rm) { u32(0x9AC00800 | (rm << 16) | (rn << 5) | rd); return 0; }
+int Msub(int rd, int rn, int rm, int ra) { u32(0x9B008000 | (rm << 16) | (ra << 10) | (rn << 5) | rd); return 0; }
+int Lsl_Reg(int rd, int rn, int rm) { u32(0x9AC02000 | (rm << 16) | (rn << 5) | rd); return 0; }
+int Lsr_Reg(int rd, int rn, int rm) { u32(0x9AC02400 | (rm << 16) | (rn << 5) | rd); return 0; }
+int Lsr_Imm(int rd, int rn, int sh) { u32(0xD3400000 | ((sh & 63) << 16) | (63 << 10) | (rn << 5) | rd); return 0; }
+int Lsl_Imm(int rd, int rn, int sh) { u32(0xD3400000 | (((64-sh) & 63) << 16) | ((63-sh) << 10) | (rn << 5) | rd); return 0; }
+
+// ---------- память ----------
+int Ldr_Off(int rt, int rn, int off)  { u32(0xF9400000 | (((off/8) & 0xFFF) << 10) | (rn << 5) | rt); return 0; }
+int Str_Off(int rt, int rn, int off)  { u32(0xF9000000 | (((off/8) & 0xFFF) << 10) | (rn << 5) | rt); return 0; }
+int Ldrw_Off(int rt, int rn, int off) { u32(0xB9400000 | (((off/4) & 0xFFF) << 10) | (rn << 5) | rt); return 0; }
+int Strw_Off(int rt, int rn, int off) { u32(0xB9000000 | (((off/4) & 0xFFF) << 10) | (rn << 5) | rt); return 0; }
+int Ldrb_Off(int rt, int rn, int off) { u32(0x39400000 | ((off & 0xFFF) << 10) | (rn << 5) | rt); return 0; }
+int Strb_Off(int rt, int rn, int off) { u32(0x39000000 | ((off & 0xFFF) << 10) | (rn << 5) | rt); return 0; }
+int Ldrh_Off(int rt, int rn, int off) { u32(0x79400000 | (((off/2) & 0xFFF) << 10) | (rn << 5) | rt); return 0; }
+int Strh_Off(int rt, int rn, int off) { u32(0x79000000 | (((off/2) & 0xFFF) << 10) | (rn << 5) | rt); return 0; }
+int Ldr_RegOff(int rt, int rn, int rm) { u32(0xF8606800 | (rm << 16) | (rn << 5) | rt); return 0; }
+int Str_RegOff(int rt, int rn, int rm) { u32(0xF8206800 | (rm << 16) | (rn << 5) | rt); return 0; }
+int Ldr_Post(int rt, int rn, int imm) { u32(0xF8400400 | ((imm & 0x1FF) << 12) | (rn << 5) | rt); return 0; }
+int Str_Post(int rt, int rn, int imm) { u32(0xF8000400 | ((imm & 0x1FF) << 12) | (rn << 5) | rt); return 0; }
+int Ldr_Pre(int rt, int rn, int imm)  { u32(0xF8400C00 | ((imm & 0x1FF) << 12) | (rn << 5) | rt); return 0; }
+int Str_Pre(int rt, int rn, int imm)  { u32(0xF8000E00 | ((imm & 0x1FF) << 12) | (rn << 5) | rt); return 0; }
+int Ldrb_Post(int rt, int rn, int imm) { u32(0x38400400 | ((imm & 0x1FF) << 12) | (rn << 5) | rt); return 0; }
+int Ldrw_Post(int rt, int rn, int imm) { u32(0xB8400400 | ((imm & 0x1FF) << 12) | (rn << 5) | rt); return 0; }
+
+// ---------- ветвления ----------
+int Jmp(int t)     { fix(1, t); u32(0x14000000); return 0; }
+int Bl(int t)      { fix(1, t); u32(0x94000000); return 0; }
+int Bcc(int cc, int t) { fix(2, t); u32(0x54000000 | cc); return 0; }
+int Cbz(int rt, int t)  { fix(3, t); u32(0xB4000000 | rt); return 0; }
+int Cbnz(int rt, int t) { fix(3, t); u32(0xB5000000 | rt); return 0; }
+int Br(int rn)     { u32(0xD61F0000 | (rn << 5)); return 0; }
+int Ret()          { u32(0xD65F03C0); return 0; }
+int Svc()          { u32(0xD4000001); return 0; }
+int SysNr(int n)   { Movz64(X8, n, 0); Svc(); return 0; }
+int Rev16(int rd, int rm) { u32(0xDAC00400 | (rm << 5) | rd); return 0; }
+int Rev32(int rd, int rm) { u32(0xDAC00800 | (rm << 5) | rd); return 0; }
+int Cset(int rd, int cc)  { u32(0x9A9F07E0 | (((cc ^ 1) & 15) << 12) | rd); return 0; }
+int FcvtzsS(int rd, int rn) { u32(0x9E380000 | (rn << 5) | rd); return 0; }
+
+// ---------- fp64 ----------
+int FaddD(int rd, int rn, int rm) { u32(0x1E602800 | (rm << 16) | (rn << 5) | rd); return 0; }
+int FsubD(int rd, int rn, int rm) { u32(0x1E603800 | (rm << 16) | (rn << 5) | rd); return 0; }
+int FmulD(int rd, int rn, int rm) { u32(0x1E600800 | (rm << 16) | (rn << 5) | rd); return 0; }
+int FdivD(int rd, int rn, int rm) { u32(0x1E601800 | (rm << 16) | (rn << 5) | rd); return 0; }
+int Fcmp(int rn, int rm)         { u32(0x1E602000 | (rm << 16) | (rn << 5)); return 0; }
+int Fmov_X2D(int rd, int rn)     { u32(0x9E670000 | (rn << 5) | rd); return 0; }
+int Fmov_D2X(int rd, int rn)     { u32(0x9E660000 | (rn << 5) | rd); return 0; }
+int Scvtf(int rd, int rn)        { u32(0x9E620000 | (rn << 5) | rd); return 0; }
+int Fcvtzs(int rd, int rn)       { u32(0x9E780000 | (rn << 5) | rd); return 0; }
+
+// ---------- IMap: int->int open-addressing хеш ----------
+// sentinel: key == -1 = пусто (ключи у нас >= 0 и < 2^62)
+// хэндл = указатель на 4 qword: [0]=key* [8]=val* [16]=cap [24]=n
+int im_new(int cap) {
+    int m; int i; int key; int val;
+    m = alloc(32);
+    key = alloc(cap * 8); val = alloc(cap * 8);
+    i = 0; while i < cap { *(key + i*8) = -1; *(val + i*8) = 0; i = i + 1; }
+    *(m) = key; *(m + 8) = val; *(m + 16) = cap; *(m + 24) = 0;
+    return m;
+}
+int im_slot(int m, int k) {             // индекс слота для k (вставляет если нет)
+    int mask; int i; int h; int key;
+    mask = *(m + 16) - 1; key = *(m);
+    h = (k * 2654435761) & 0x7FFFFFFF;
+    i = h & mask;
+    while *(key + i*8) != -1 {
+        if *(key + i*8) == k { return i; }
+        i = (i + 1) & mask;
+    }
+    *(key + i*8) = k; *(m + 24) = *(m + 24) + 1;
+    return i;
+}
+int im_get(int m, int k, int dflt) {
+    int mask; int i; int h; int key; int val;
+    mask = *(m + 16) - 1; key = *(m); val = *(m + 8);
+    h = (k * 2654435761) & 0x7FFFFFFF;
+    i = h & mask;
+    while *(key + i*8) != -1 {
+        if *(key + i*8) == k { return *(val + i*8); }
+        i = (i + 1) & mask;
+    }
+    return dflt;
+}
+int im_has(int m, int k) { return im_get(m, k, -2147483647) != -2147483647; }
+int im_put(int m, int k, int v) { int i; i = im_slot(m, k); *(*(m + 8) + i*8) = v; return v; }
+int im_add1(int m, int k) { int i; i = im_slot(m, k); *(*(m + 8) + i*8) = *(*(m + 8) + i*8) + 1; return *(*(m + 8) + i*8); }
+
+// ---------- VSt: виртуальный регистровый стек (порт v2emit.sh) ----------
+// слот = (tag, val): tag 0=R 1=H 2=P 3=Q 4=C 5=A 6=L 7=F
+const int ST_R=0; const int ST_H=1; const int ST_P=2; const int ST_Q=3;
+const int ST_C=4; const int ST_A=5; const int ST_L=6; const int ST_F=7;
+const int VPOOL_N=8;
+int VPOOL0() { return 9; }              // VPOOL = 9 10 14 15 16 17 20 21
+int vpool(int i) {
+    if i == 0 { return 9; }  if i == 1 { return 10; }
+    if i == 2 { return 14; } if i == 3 { return 15; }
+    if i == 4 { return 16; } if i == 5 { return 17; }
+    if i == 6 { return 20; } return 21;
+}
+int RFREE[8];                            // по индексу пула
+int VD; int VStag[64]; int VSval[64];
+int RVR; int VGR; int VPR;
+
+int vfree(int r) {                      // рег -> индекс пула -> free
+    int i;
+    i = 0; while i < VPOOL_N { if vpool(i) == r { RFREE[i] = 1; return 0; } i = i + 1; }
+    return 0;
+}
+int valloc() {                          // для производителей: спилит нижний
+    int i;
+    while 1 {
+        i = 0; while i < VPOOL_N { if RFREE[i] != 0 { RFREE[i] = 0; RVR = vpool(i); return RVR; } i = i + 1; }
+        if VD == 0 { RVR = -1; return -1; }
+        vspill_bottom();
+    }
+    return -1;
+}
+int valloc_ns() {                       // для потребителей: без спила
+    int i;
+    i = 0; while i < VPOOL_N { if RFREE[i] != 0 { RFREE[i] = 0; RVR = vpool(i); return RVR; } i = i + 1; }
+    RVR = -1; return -1;
+}
+int vpush(int tag, int val) {
+    if VD >= VPOOL_N { vspill_bottom(); }
+    VStag[VD] = tag; VSval[VD] = val; VD = VD + 1; return 0;
+}
+int vget(int i) {                       // слот i -> регистр (материализация)
+    int t; int v;
+    t = VStag[i]; v = VSval[i];
+    if t == ST_R || t == ST_H { VGR = v; return v; }
+    valloc_ns();
+    if RVR < 0 {
+        if t == ST_C { Mov_Imm64(X13, v); }
+        else if t == ST_A { Mov_Label(X13, NL(L_gdata)); AddI64(X13, v); }
+        else if t == ST_L { Mov_Imm64(X11, v); Add_Reg(X13, X22, X11); }
+        else if t == ST_F { Cset(X13, v); }
+        else { Mov_Reg(X13, v); }        // P|Q
+        VGR = X13; return X13;
+    }
+    if t == ST_C { Mov_Imm64(RVR, v); }
+    else if t == ST_A { Mov_Label(RVR, NL(L_gdata)); AddI64(RVR, v); }
+    else if t == ST_L { Mov_Imm64(X11, v); Add_Reg(RVR, X22, X11); }
+    else if t == ST_F { Cset(RVR, v); }
+    else { Mov_Reg(RVR, v); }
+    VStag[i] = ST_R; VSval[i] = RVR; VGR = RVR; return RVR;
+}
+int vspill_bottom() {
+    int t; int v; int i;
+    t = VStag[0]; v = VSval[0];
+    if t == ST_R || t == ST_H { Str_Pre(v, X19, -8); vfree(v); }
+    else if t == ST_P || t == ST_Q { Mov_Reg(X13, v); Str_Pre(X13, X19, -8); }
+    else if t == ST_C { Mov_Imm64(X13, v); Str_Pre(X13, X19, -8); }
+    else if t == ST_A { Mov_Label(X13, NL(L_gdata)); AddI64(X13, v); Str_Pre(X13, X19, -8); }
+    else if t == ST_L { Mov_Imm64(X11, v); Add_Reg(X13, X22, X11); Str_Pre(X13, X19, -8); }
+    else if t == ST_F { Cset(X13, v); Str_Pre(X13, X19, -8); }
+    i = 0; while i + 1 < VD { VStag[i] = VStag[i+1]; VSval[i] = VSval[i+1]; i = i + 1; }
+    VD = VD - 1; return 0;
+}
+int vpop() {
+    if VD == 0 {
+        valloc_ns(); if RVR < 0 { RVR = X13; }
+        Ldr_Post(RVR, X19, 8); VPR = RVR; return RVR;
+    }
+    vget(VD - 1); VD = VD - 1; VPR = VGR; return VPR;
+}
+int vflush() {
+    int i;
+    i = 0; while i < VD { vget(i); Str_Pre(VGR, X19, -8); vfree(VGR); i = i + 1; }
+    VD = 0; return 0;
+}
+int vres(int ta, int tb) {              // top R -> H если операнд heap
+    if VD > 0 {
+        if VStag[VD-1] == ST_R {
+            if ta == ST_H || ta == ST_Q || tb == ST_H || tb == ST_Q {
+                VStag[VD-1] = ST_H;
+            }
+        }
+    }
+    return 0;
+}
+int vflag_protect() {
+    int i;
+    i = 0; while i < VD { if VStag[i] == ST_F { vget(i); } i = i + 1; }
+    return 0;
+}
+int vdiscard() {
+    if VD > 0 {
+        if VStag[VD-1] == ST_R || VStag[VD-1] == ST_H { vfree(VSval[VD-1]); }
+        VD = VD - 1;
+    }
+    return 0;
+}
+// биноп: fid 0=Add_Reg 1=Sub_Reg 2=Mul 3=Sdiv 4=And 5=Orr 6=Eor 7=Lsl 8=Lsr
+int vbin2(int fid) {
+    int rb; int ra;
+    vpop(); rb = VPR; vpop(); ra = VPR;
+    if fid == 0 { Add_Reg(ra, ra, rb); }
+    else if fid == 1 { Sub_Reg(ra, ra, rb); }
+    else if fid == 2 { Mul(ra, ra, rb); }
+    else if fid == 3 { Sdiv(ra, ra, rb); }
+    else if fid == 4 { And_Reg(ra, ra, rb); }
+    else if fid == 5 { Orr_Reg(ra, ra, rb); }
+    else if fid == 6 { Eor_Reg(ra, ra, rb); }
+    else if fid == 7 { Lsl_Reg(ra, ra, rb); }
+    else { Lsr_Reg(ra, ra, rb); }
+    vfree(rb); vpush(ST_R, ra); return 0;
+}
+int vcmp(int cc) {                      // сравнение -> F<cc>
+    int ta; int tb; int r; int rb; int ra;
+    ta = -1; tb = -1;
+    if VD > 1 { ta = VStag[VD-2]; }
+    if VD > 0 { tb = VStag[VD-1]; }
+    if ta == ST_C && tb == ST_C {
+        r = 0;
+        if cc == CC_EQ { if VSval[VD-2] == VSval[VD-1] { r = 1; } }
+        if cc == CC_NE { if VSval[VD-2] != VSval[VD-1] { r = 1; } }
+        if cc == CC_LT { if VSval[VD-2] <  VSval[VD-1] { r = 1; } }
+        if cc == CC_LE { if VSval[VD-2] <= VSval[VD-1] { r = 1; } }
+        if cc == CC_GT { if VSval[VD-2] >  VSval[VD-1] { r = 1; } }
+        if cc == CC_GE { if VSval[VD-2] >= VSval[VD-1] { r = 1; } }
+        VD = VD - 2; vpush(ST_C, r); return 0;
+    }
+    vflag_protect();
+    if tb == ST_C && VSval[VD-1] >= 0 && VSval[VD-1] <= 4095 {
+        int c; c = VSval[VD-1];
+        vdiscard();
+        vpop(); ra = VPR;
+        Cmp_Imm(ra, c); vfree(ra); vpush(ST_F, cc); return 0;
+    }
+    vpop(); rb = VPR; vpop(); ra = VPR;
+    Cmp(ra, rb); vfree(ra); vfree(rb);
+    vpush(ST_F, cc); return 0;
+}
+
+// ---------- gdata-промоушн (v3) ----------
+int GMAP; int GCLEAN; int GDIRTY; int GHOLD;
+int gsync() {                           // dirty G-слоты -> gdata (порядок = bash-итерация GMAP)
+    int i; int off;
+    i = 0; while i < GNORD {
+        off = GORD[i];
+        if im_get(GDIRTY, off, 0) != 0 {
+            Mov_Label(X13, NL(L_gdata)); AddI64(X13, off);
+            Str_Off(im_get(GMAP, off, 0), X13, 0);
+        }
+        i = i + 1;
+    }
+    // bash: GCLEAN=(); GDIRTY=()
+    i = 0; while i < *(GCLEAN + 16) { *(*(GCLEAN) + i*8) = -1; i = i + 1; } *(GCLEAN + 24) = 0;
+    i = 0; while i < *(GDIRTY + 16) { *(*(GDIRTY) + i*8) = -1; i = i + 1; } *(GDIRTY + 24) = 0;
+    return 0;
+}
+int gsync1(int off) {
+    if im_get(GDIRTY, off, 0) == 0 { return 0; }
+    Mov_Label(X13, NL(L_gdata)); AddI64(X13, off);
+    Str_Off(im_get(GMAP, off, 0), X13, 0);
+    im_put(GDIRTY, off, 0); im_put(GCLEAN, off, 1);
+    return 0;
+}
+
+// ---------- импорты (PLT/GOT, dynsym/dynstr) ----------
+byte* IMP_NAMES;
+int NIMP;                                // = 42
+int STRB[4096]; int NSTRB; int STRPOS[128];
+int DYN_N; int DYNPOS; int SYMPOS; int SYMPVAL; int RELAPOS; int DYNSTR_LBL_POS;
+
+int str_add(byte* s, int idx) {          // -> STRPOS[idx]
+    int i;
+    STRPOS[idx] = NSTRB;
+    i = 0; while ldb(s+i) != 0 { STRB[NSTRB] = ldb(s+i); NSTRB = NSTRB + 1; i = i + 1; }
+    STRB[NSTRB] = 0; NSTRB = NSTRB + 1;
+    return 0;
+}
+int imp_id(byte* s) {                    // индекс имени в IMP_NAMES или -1
+    int i; int j; int eq;
+    i = 0; while i < NIMP {
+        eq = 1; j = 0;
+        while ldb(*(IMP_NAMES + i*8) + j) != 0 || ldb(s + j) != 0 {
+            if ldb(*(IMP_NAMES + i*8) + j) != ldb(s + j) { eq = 0; break; }
+            j = j + 1;
+        }
+        if eq != 0 { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+// dynstr slots: 0=libandroid 1=libc 2=libEGL 3=libGLESv2 4=onCreate 5..=imports
+const int DS_LIBAND=0; const int DS_LIBC=1; const int DS_LIBEGL=2;
+const int DS_LIBGLES=3; const int DS_ONCREATE=4;
+
+int PLT(int i) {                         // plt_<i>: adrp x16,got_i | ldr | br
+    fix(6, NL(L_GOT0 + i)); u32(0x90000000 | X16);
+    fix(8, NL(L_GOT0 + i)); u32(0xF9400000 | (X16 << 5) | X16);
+    u32(0xD61F0000 | (X16 << 5));
+    return 0;
+}
+int BlPlt(int i) { Bl(NL(L_PLT0 + i)); return 0; }
+
+int FBW; int FBH;
+
+// ---------- dynmeta: dynamic + dynsym + dthash + rela.plt + dynstr ----------
+int emit_dynmeta() {
+    int i;
+    NSTRB = 1; STRB[0] = 0;               // dynstr начинается с \0
+    str_add("libandroid.so", DS_LIBAND);
+    str_add("libc.so", DS_LIBC);
+    str_add("libEGL.so", DS_LIBEGL);
+    str_add("libGLESv2.so", DS_LIBGLES);
+    str_add("ANativeActivity_onCreate", DS_ONCREATE);
+    i = 0; while i < NIMP { str_add(*(IMP_NAMES + i*8), 5 + i); i = i + 1; }
+
+    DYN_N = 13;
+    Lbl(L_dynsec); DYNPOS = CN;
+    i = 0; while i < DYN_N * 2 { u64(0); i = i + 1; }
+
+    Lbl(L_dynsym); SYMPOS = CN;
+    u32(0); u8(0); u8(0); u16z(0); u64(0); u64(0);          // sym0 null
+    i = 0; while i < NIMP {                                // UNDEF-импорты
+        u32(STRPOS[5 + i]); u8(0x12); u8(0); u16z(0); u64(0); u64(0);
+        i = i + 1;
+    }
+    u32(STRPOS[DS_ONCREATE]);                              // экспорт
+    u8(0x12); u8(0); u16z(1); SYMPVAL = CN; u64(0); u64(0);
+
+    Lbl(L_dthash);
+    u32(1);                                                // nbucket
+    u32(NIMP + 2);                                         // nchain
+    u32(1);                                                // bucket[0] -> sym1
+    u32(0);                                                // chain[0] = null
+    i = 1; while i <= NIMP { u32(i + 1); i = i + 1; }      // chain[i] -> i+1
+    u32(0);                                                // chain[NIMP+1] = end
+
+    Lbl(L_relaplt); RELAPOS = CN;
+    i = 0; while i < NIMP { u64(0); u64(((1 + i) << 32) | 1026); u64(0); i = i + 1; }
+
+    Lbl(L_dynstr); DYNSTR_LBL_POS = CN;
+    i = 0; while i < NSTRB { u8(STRB[i]); i = i + 1; }
+    while (CN & 3) != 0 { u8(0); }
+    return 0;
+}
+
+// ---------- отладка: ev_write (x10 = байт в events.bin, O_APPEND) ----------
+int emit_ev_write() {
+    Lbl(L_ev_write);
+    Str_Pre(XLR, XSP, -16);
+    Mov_Label(X9, NL(L_dbg_evbuf));
+    Str_Off(X10, X9, 0);
+    Mov_Imm64(X0, 0xFFFFFFFFFFFFFF9C);
+    Mov_Label(X1, NL(L_dbg_events));
+    Mov_Imm64(X2, 0x441);                                   // O_WRONLY|CREAT|APPEND
+    Mov_Imm64(X3, 420);
+    SysNr(NR_openat);
+    Cmp_Imm(X0, 0);
+    Bcc(CC_LT, NL(L_ev_no));
+    Mov_Reg(X14, X0);
+    Mov_Label(X1, NL(L_dbg_evbuf));
+    Movz64(X2, 1, 0);
+    SysNr(NR_write);
+    Mov_Reg(X0, X14);
+    SysNr(NR_close);
+    Lbl(L_ev_no);
+    Ldr_Post(XLR, XSP, 16);
+    Ret();
+    return 0;
+}
+
+// ---------- ANativeActivity_onCreate + callbacks + worker ----------
+int emit_entry() {
+    Lbl(L_onCreate);
+    Str_Pre(XLR, XSP, -16);
+    Mov_Label(X9, NL(L_g_activity));
+    Str_Off(X0, X9, 0);
+    Ldr_Off(X10, X0, 0);                                    // activity->callbacks
+    Mov_Label(X11, NL(L_cb_destroy));
+    Str_Off(X11, X10, 40);                                  // onDestroy
+    Mov_Label(X11, NL(L_cb_wincreate));
+    Str_Off(X11, X10, 56);                                  // onNativeWindowCreated
+    Mov_Label(X11, NL(L_cb_windestroy));
+    Str_Off(X11, X10, 80);                                  // onNativeWindowDestroyed
+    Mov_Label(X11, NL(L_cb_iqcreate));
+    Str_Off(X11, X10, 88);                                  // onInputQueueCreated
+    Mov_Label(X11, NL(L_cb_iqdestroy));
+    Str_Off(X11, X10, 96);                                  // onInputQueueDestroyed
+    Mov_Label(X0, NL(L_g_tid));
+    Movz64(X1, 0, 0);
+    Mov_Label(X2, NL(L_worker_entry));
+    Movz64(X3, 0, 0);
+    BlPlt(imp_index("pthread_create"));
+    Ldr_Post(XLR, XSP, 16);
+    Ret();
+
+    // cb_wincreate(activity, window)
+    Lbl(L_cb_wincreate);
+    Str_Pre(XLR, XSP, -16);
+    Mov_Label(X9, NL(L_g_window));
+    Str_Off(X1, X9, 0);
+    Mov_Imm64(X0, 0xFFFFFFFFFFFFFF9C);
+    Mov_Label(X1, NL(L_dbg_win));
+    Mov_Imm64(X2, 0x241);
+    Mov_Imm64(X3, 420);
+    SysNr(NR_openat);
+    Cmp_Imm(X0, 0);
+    Bcc(CC_LT, NL(L_cw_nofile));
+    Mov_Reg(X14, X0);
+    Movz64(X1, 119, 0);
+    Mov_Label(X9, NL(L_dbg_win));
+    Mov_Reg(X1, X9);
+    Movz64(X2, 1, 0);
+    SysNr(NR_write);
+    Mov_Reg(X0, X14);
+    SysNr(NR_close);
+    Lbl(L_cw_nofile);
+    Mov_Label(X9, NL(L_g_window));
+    Ldr_Off(X1, X9, 0);
+    Mov_Reg(X0, X1);
+    Mov_Imm64(X1, FBW);
+    Mov_Imm64(X2, FBH);
+    Movz64(X3, 5, 0);                                       // BGRA_8888
+    BlPlt(imp_index("ANativeWindow_setBuffersGeometry"));
+    Movz64(X10, 67, 0);
+    Bl(NL(L_ev_write));                                     // 'C'
+    Ldr_Post(XLR, XSP, 16);
+    Ret();
+
+    Lbl(L_cb_windestroy);
+    Mov_Label(X9, NL(L_g_window)); Str_Off(XZR, X9, 0);
+    Movz64(X10, 68, 0); Jmp(NL(L_ev_write));                // 'D'
+    Lbl(L_cb_iqcreate);
+    Mov_Label(X9, NL(L_g_iq)); Str_Off(X1, X9, 0);
+    Movz64(X10, 73, 0); Jmp(NL(L_ev_write));                // 'I'
+    Lbl(L_cb_iqdestroy);
+    Mov_Label(X9, NL(L_g_iq)); Str_Off(XZR, X9, 0);
+    Movz64(X10, 105, 0); Jmp(NL(L_ev_write));               // 'i'
+    emit_ev_write();                                        // ev_write + ev_no
+    Lbl(L_cb_destroy);
+    Movz64(X10, 88, 0); Bl(NL(L_ev_write));                 // 'X'
+    Movz64(X0, 0, 0); SysNr(NR_exit_group);
+
+    // worker_entry: vstack init -> pc_0
+    Lbl(L_worker_entry);
+    Mov_Label(X19, NL(L_vstack));
+    Mov_Imm64(X9, 0x100000);
+    Add_Reg(X19, X19, X9);
+    Mov_Imm64(X22, 0);
+    Movz64(X0, 1, 0);                                       // ALOOPER_PREPARE_ALLOW_NON_CALLBACKS
+    BlPlt(imp_index("ALooper_prepare"));
+    Mov_Label(X9, NL(L_g_looper));
+    Str_Off(X0, X9, 0);
+    Movz64(X10, 114, 0);
+    Bl(NL(L_ev_write));                                         // 'r'
+    Jmp(0);                                                 // pc_0
+    return 0;
+}
+
+// ---------- api_* — sys-примитивы ----------
+int emit_api_head() {
+    Lbl(L_api_exit0); Movz64(X0, 0, 0);
+    Lbl(L_api_exit);
+    SysNr(NR_exit_group);
+    Lbl(L_op_bad); Movz64(X0, 4, 0); Jmp(NL(L_api_exit));
+    Lbl(L_op_hw);  Movz64(X0, 10, 0); Jmp(NL(L_api_exit));
+
+    // sys 0: exit(code)
+    Lbl(L_sys_exit);
+    Ldr_Off(X0, X19, 0);
+    Jmp(NL(L_api_exit));
+    return 0;
+}
+
+// sys 1: print(ptr,len) — len==FBW*FBH*4 -> present в ANativeWindow
+int emit_api_print() {
+    Lbl(L_api_print);
+    Ldr_Off(X1, X19, 8);
+    Ldr_Off(X2, X19, 0);
+    Mov_Imm64(X9, FBW * FBH * 4);
+    Cmp(X2, X9);
+    Bcc(CC_NE, NL(L_ap_skip));
+    Mov_Label(X9, NL(L_g_window));
+    Ldr_Off(X11, X9, 0);
+    Cbnz(X11, NL(L_ap_have));
+    // debug3: окна нет — nowin.bin
+    Mov_Label(X9, NL(L_g_dbg3));
+    Ldr_Off(X10, X9, 0);
+    Cbnz(X10, NL(L_ap_skip));
+    Mov_Imm64(X10, 1);
+    Str_Off(X10, X9, 0);
+    Mov_Imm64(X0, 0xFFFFFFFFFFFFFF9C);
+    Mov_Label(X1, NL(L_dbg_nowin));
+    Mov_Imm64(X2, 0x241);
+    Mov_Imm64(X3, 420);
+    SysNr(NR_openat);
+    Cmp_Imm(X0, 0);
+    Bcc(CC_LT, NL(L_ap_skip));
+    Mov_Reg(X14, X0);
+    SysNr(NR_close);
+    Jmp(NL(L_ap_skip));
+    Lbl(L_ap_have);
+    // GPU-ветка: eglok 1 -> gl_present; 0 -> ленивый init; -1 -> blit
+    Mov_Label(X9, NL(L_g_eglok));
+    Ldr_Off(X10, X9, 0);
+    Cmp_Imm(X10, 1);
+    Bcc(CC_EQ, NL(L_ap_gl));
+    Cmp_Imm(X10, 0);
+    Bcc(CC_NE, NL(L_ap_blit));
+    Str_Pre(XLR, XSP, -16);
+    Str_Pre(X1, XSP, -16);
+    Bl(NL(L_egl_init));
+    Ldr_Post(X1, XSP, 16);
+    Ldr_Post(XLR, XSP, 16);
+    Mov_Label(X9, NL(L_g_eglok));
+    Ldr_Off(X10, X9, 0);
+    Cmp_Imm(X10, 1);
+    Bcc(CC_EQ, NL(L_ap_gl));
+    Jmp(NL(L_ap_blit));
+    Lbl(L_ap_gl);
+    Mov_Reg(X0, X1);
+    Bl(NL(L_gl_present));
+    Add_Imm(X19, X19, 16);
+    Ret();
+    Lbl(L_ap_blit);
+    Mov_Label(X9, NL(L_g_window));
+    Ldr_Off(X11, X9, 0);
+    Str_Pre(XLR, XSP, -16);
+    Str_Pre(X1, XSP, -16);
+    Mov_Reg(X0, X11);
+    Mov_Label(X1, NL(L_wbuf));
+    Movz64(X2, 0, 0);
+    BlPlt(imp_index("ANativeWindow_lock"));
+    Cmp_Imm(X0, 0);
+    Bcc(CC_EQ, NL(L_ap_lockok));
+    Movz64(X10, 76, 0); Bl(NL(L_ev_write));                 // 'L' = lock failed
+    Jmp(NL(L_ap_pop));
+    Lbl(L_ap_lockok);
+    // однократный дамп wbuf+rc в wbuf.bin
+    Mov_Label(X9, NL(L_g_dbg));
+    Ldr_Off(X10, X9, 0);
+    Cbnz(X10, NL(L_ap_nodbg));
+    Movz64(X10, 1, 0);
+    Str_Off(X10, X9, 0);
+    Mov_Label(X9, NL(L_wbuf));
+    Str_Off(X0, X9, 56);                                    // lock rc в хвост
+    Mov_Imm64(X0, 0xFFFFFFFFFFFFFF9C);
+    Mov_Label(X1, NL(L_dbg_path));
+    Mov_Imm64(X2, 0x241);
+    Mov_Imm64(X3, 420);
+    SysNr(NR_openat);
+    Cmp_Imm(X0, 0);
+    Bcc(CC_LT, NL(L_ap_nodbg));
+    Mov_Reg(X14, X0);
+    Mov_Label(X1, NL(L_wbuf));
+    Movz64(X2, 64, 0);
+    SysNr(NR_write);
+    Mov_Reg(X0, X14);
+    SysNr(NR_close);
+    Lbl(L_ap_nodbg);
+    // счётчик present-ов в frames.bin
+    Mov_Label(X9, NL(L_g_frames));
+    Ldr_Off(X10, X9, 0);
+    Add_Imm(X10, X10, 1);
+    Str_Off(X10, X9, 0);
+    Mov_Imm64(X0, 0xFFFFFFFFFFFFFF9C);
+    Mov_Label(X1, NL(L_dbg_frames));
+    Mov_Imm64(X2, 0x241);
+    Mov_Imm64(X3, 420);
+    SysNr(NR_openat);
+    Cmp_Imm(X0, 0);
+    Bcc(CC_LT, NL(L_ap_b));
+    Mov_Reg(X14, X0);
+    Mov_Label(X1, NL(L_g_frames));
+    Movz64(X2, 16, 0);
+    SysNr(NR_write);
+    Mov_Reg(X0, X14);
+    SysNr(NR_close);
+    Lbl(L_ap_b);
+    Mov_Label(X9, NL(L_wbuf));
+    Ldr_Off(X11, X9, 16);                                   // bits (оффсет 16!)
+    Cbz(X11, NL(L_ap_pop));
+    Ldrw_Off(X12, X9, 8);                                   // stride (px)
+    Lsl_Imm(X12, X12, 2);                                   // stride bytes
+    Ldr_Off(X10, XSP, 0);                                   // fb
+    Mov_Imm64(X13, FBH);
+    Lbl(L_ap_row);
+    Mov_Reg(X14, X11);
+    Mov_Reg(X15, X10);
+    Mov_Imm64(X9, FBW / 2);                                 // qword'ов на строку
+    Lbl(L_ap_px);
+    Ldr_Post(X16, X15, 8);
+    Str_Post(X16, X14, 8);
+    Sub_Imm(X9, X9, 1);
+    Cbnz(X9, NL(L_ap_px));
+    Add_Imm(X10, X10, FBW * 4);
+    Add_Reg(X11, X11, X12);
+    Sub_Imm(X13, X13, 1);
+    Cbnz(X13, NL(L_ap_row));
+    Movz64(X10, 66, 0); Bl(NL(L_ev_write));                 // 'B' = blit done
+    // debug2: первые 64 байта fb
+    Mov_Label(X9, NL(L_g_dbg2));
+    Ldr_Off(X10, X9, 0);
+    Cbnz(X10, NL(L_ap_nodbg2));
+    Mov_Imm64(X10, 1);
+    Str_Off(X10, X9, 0);
+    Mov_Imm64(X0, 0xFFFFFFFFFFFFFF9C);
+    Mov_Label(X1, NL(L_dbg_fb));
+    Mov_Imm64(X2, 0x241);
+    Mov_Imm64(X3, 420);
+    SysNr(NR_openat);
+    Cmp_Imm(X0, 0);
+    Bcc(CC_LT, NL(L_ap_nodbg2));
+    Mov_Reg(X14, X0);
+    Mov_Label(X1, NL(L_wbuf));
+    Ldr_Off(X1, X1, 16);                                    // bits
+    Movz64(X2, 64, 0);
+    SysNr(NR_write);
+    Mov_Reg(X0, X14);
+    Ldr_Off(X1, XSP, 0);                                    // сам fb
+    Movz64(X2, 64, 0);
+    SysNr(NR_write);
+    Mov_Reg(X0, X14);
+    SysNr(NR_close);
+    Lbl(L_ap_nodbg2);
+    Mov_Label(X9, NL(L_g_window));
+    Ldr_Off(X0, X9, 0);
+    BlPlt(imp_index("ANativeWindow_unlockAndPost"));
+    Mov_Reg(X17, X0);
+    Movz64(X10, 80, 0); Bl(NL(L_ev_write));                 // 'P' = posted
+    Mov_Reg(X0, X17);
+    Mov_Label(X9, NL(L_g_frames));
+    Str_Off(X0, X9, 8);                                     // rc unlockAndPost
+    Ldr_Off(X10, X9, 0);
+    Add_Imm(X10, X10, 1);
+    Str_Off(X10, X9, 0);
+    Mov_Imm64(X0, 0xFFFFFFFFFFFFFF9C);
+    Mov_Label(X1, NL(L_dbg_frames));
+    Mov_Imm64(X2, 0x241);
+    Mov_Imm64(X3, 420);
+    SysNr(NR_openat);
+    Cmp_Imm(X0, 0);
+    Bcc(CC_LT, NL(L_ap_pop));
+    Mov_Reg(X14, X0);
+    Mov_Label(X1, NL(L_g_frames));
+    Movz64(X2, 16, 0);
+    SysNr(NR_write);
+    Mov_Reg(X0, X14);
+    SysNr(NR_close);
+    Lbl(L_ap_pop);
+    Ldr_Post(X9, XSP, 16);
+    Ldr_Post(XLR, XSP, 16);
+    Lbl(L_ap_skip);
+    Add_Imm(X19, X19, 16);
+    Ret();
+    return 0;
+}
+
+// ---------- EGL/GLES2: ленивый egl_init ----------
+int emit_egl_init() {
+    Lbl(L_egl_init);
+    Str_Pre(XLR, XSP, -16);
+    Mov_Label(X9, NL(L_g_window)); Ldr_Off(X10, X9, 0);
+    Cbz(X10, NL(L_ei_fail));
+    Movz64(X0, 0, 0);
+    BlPlt(imp_index("eglGetDisplay"));
+    Cbz(X0, NL(L_ei_fail));
+    Mov_Label(X9, NL(L_g_dpy)); Str_Off(X0, X9, 0);
+    Movz64(X1, 0, 0); Movz64(X2, 0, 0);
+    BlPlt(imp_index("eglInitialize"));
+    Cmp_Imm(X0, 0); Bcc(CC_EQ, NL(L_ei_fail));
+    Mov_Label(X9, NL(L_g_dpy)); Ldr_Off(X0, X9, 0);
+    Mov_Label(X1, NL(L_egl_at));
+    Mov_Label(X2, NL(L_g_cfg));
+    Movz64(X3, 1, 0);
+    Mov_Label(X4, NL(L_g_ncfg));
+    BlPlt(imp_index("eglChooseConfig"));
+    Cmp_Imm(X0, 0); Bcc(CC_EQ, NL(L_ei_fail));
+    Mov_Label(X9, NL(L_g_dpy)); Ldr_Off(X0, X9, 0);
+    Mov_Label(X9, NL(L_g_cfg)); Ldr_Off(X1, X9, 0);
+    Mov_Label(X9, NL(L_g_window)); Ldr_Off(X2, X9, 0);
+    Movz64(X3, 0, 0);
+    BlPlt(imp_index("eglCreateWindowSurface"));
+    Cbz(X0, NL(L_ei_fail));
+    Mov_Label(X9, NL(L_g_surf)); Str_Off(X0, X9, 0);
+    Mov_Label(X9, NL(L_g_dpy)); Ldr_Off(X0, X9, 0);
+    Mov_Label(X9, NL(L_g_cfg)); Ldr_Off(X1, X9, 0);
+    Movz64(X2, 0, 0);
+    Mov_Label(X3, NL(L_ctx_at));
+    BlPlt(imp_index("eglCreateContext"));
+    Cbz(X0, NL(L_ei_fail));
+    Mov_Label(X9, NL(L_g_ctx)); Str_Off(X0, X9, 0);
+    Mov_Label(X9, NL(L_g_dpy)); Ldr_Off(X0, X9, 0);
+    Mov_Label(X9, NL(L_g_surf)); Ldr_Off(X1, X9, 0);
+    Mov_Reg(X2, X1);
+    Mov_Label(X9, NL(L_g_ctx)); Ldr_Off(X3, X9, 0);
+    BlPlt(imp_index("eglMakeCurrent"));
+    Cmp_Imm(X0, 0); Bcc(CC_EQ, NL(L_ei_fail));
+    Movz64(X0, 0, 0); Movz64(X1, 0, 0);
+    Mov_Imm64(X2, FBW); Mov_Imm64(X3, FBH);
+    BlPlt(imp_index("glViewport"));
+    Mov_Imm64(X0, 3042); BlPlt(imp_index("glEnable"));          // GL_BLEND
+    Mov_Imm64(X0, 770); Mov_Imm64(X1, 771);
+    BlPlt(imp_index("glBlendFunc"));
+    // вершинный шейдер
+    Mov_Imm64(X0, 0x8B31); BlPlt(imp_index("glCreateShader"));  // VERTEX
+    Mov_Label(X9, NL(L_g_shv)); Str_Off(X0, X9, 0);
+    Mov_Label(X9, NL(L_vs_src)); Mov_Label(X10, NL(L_sh_pptr)); Str_Off(X9, X10, 0);
+    Movz64(X1, 1, 0); Mov_Label(X2, NL(L_sh_pptr)); Movz64(X3, 0, 0);
+    BlPlt(imp_index("glShaderSource"));
+    Mov_Label(X9, NL(L_g_shv)); Ldr_Off(X0, X9, 0);
+    BlPlt(imp_index("glCompileShader"));
+    // фрагментный шейдер
+    Mov_Imm64(X0, 0x8B30); BlPlt(imp_index("glCreateShader"));  // FRAGMENT
+    Mov_Label(X9, NL(L_g_shf)); Str_Off(X0, X9, 0);
+    Mov_Label(X9, NL(L_fs_src)); Mov_Label(X10, NL(L_sh_pptr)); Str_Off(X9, X10, 0);
+    Movz64(X1, 1, 0); Mov_Label(X2, NL(L_sh_pptr)); Movz64(X3, 0, 0);
+    BlPlt(imp_index("glShaderSource"));
+    Mov_Label(X9, NL(L_g_shf)); Ldr_Off(X0, X9, 0);
+    BlPlt(imp_index("glCompileShader"));
+    // программа
+    BlPlt(imp_index("glCreateProgram"));
+    Mov_Label(X9, NL(L_g_prog)); Str_Off(X0, X9, 0);
+    Mov_Label(X9, NL(L_g_shv)); Ldr_Off(X1, X9, 0);
+    BlPlt(imp_index("glAttachShader"));
+    Mov_Label(X9, NL(L_g_prog)); Ldr_Off(X0, X9, 0);
+    Mov_Label(X9, NL(L_g_shf)); Ldr_Off(X1, X9, 0);
+    BlPlt(imp_index("glAttachShader"));
+    Mov_Label(X9, NL(L_g_prog)); Ldr_Off(X0, X9, 0);
+    BlPlt(imp_index("glLinkProgram"));
+    Mov_Label(X9, NL(L_g_prog)); Ldr_Off(X0, X9, 0);
+    BlPlt(imp_index("glUseProgram"));
+    // локации атрибутов/юниформа
+    Mov_Label(X1, NL(L_nm_ap)); BlPlt(imp_index("glGetAttribLocation"));
+    Mov_Label(X9, NL(L_g_locp)); Str_Off(X0, X9, 0);
+    Mov_Label(X9, NL(L_g_prog)); Ldr_Off(X0, X9, 0);
+    Mov_Label(X1, NL(L_nm_at)); BlPlt(imp_index("glGetAttribLocation"));
+    Mov_Label(X9, NL(L_g_loct)); Str_Off(X0, X9, 0);
+    Mov_Label(X9, NL(L_g_prog)); Ldr_Off(X0, X9, 0);
+    Mov_Label(X1, NL(L_nm_as)); BlPlt(imp_index("glGetAttribLocation"));
+    Mov_Label(X9, NL(L_g_locs)); Str_Off(X0, X9, 0);
+    Mov_Label(X9, NL(L_g_prog)); Ldr_Off(X0, X9, 0);
+    Mov_Label(X1, NL(L_nm_utx)); BlPlt(imp_index("glGetUniformLocation"));
+    Movz64(X1, 0, 0);
+    BlPlt(imp_index("glUniform1i"));
+    Mov_Label(X9, NL(L_g_locp)); Ldr_Off(X0, X9, 0);
+    BlPlt(imp_index("glEnableVertexAttribArray"));
+    Mov_Label(X9, NL(L_g_loct)); Ldr_Off(X0, X9, 0);
+    BlPlt(imp_index("glEnableVertexAttribArray"));
+    Mov_Label(X9, NL(L_g_locs)); Ldr_Off(X0, X9, 0);
+    BlPlt(imp_index("glEnableVertexAttribArray"));
+    // fb-текстура (индекс 0)
+    Movz64(X0, 1, 0); Mov_Label(X1, NL(L_g_tex0));
+    BlPlt(imp_index("glGenTextures"));
+    Mov_Imm64(X0, 3553);
+    Mov_Label(X9, NL(L_g_tex0)); Ldr_Off(X1, X9, 0);
+    BlPlt(imp_index("glBindTexture"));
+    Bl(NL(L_gl_texparam));
+    Str_Pre(XZR, XSP, -16);                                   // pixels=NULL (arg9)
+    Mov_Imm64(X0, 3553); Movz64(X1, 0, 0); Mov_Imm64(X2, 0x80E1);
+    Mov_Imm64(X3, FBW); Mov_Imm64(X4, FBH); Movz64(X5, 0, 0);
+    Mov_Imm64(X6, 0x80E1); Mov_Imm64(X7, 0x1401);
+    BlPlt(imp_index("glTexImage2D"));
+    Add_Imm(XSP, XSP, 16);
+    // константные массивы: vuv / vpos2 / vsh2
+    Mov_Label(X9, NL(L_vuv));
+    Mov_Imm64(X10, 32767);
+    Strh_Off(XZR, X9, 0);  Strh_Off(X10, X9, 2);
+    Strh_Off(X10, X9, 4);  Strh_Off(X10, X9, 6);
+    Strh_Off(X10, X9, 8);  Strh_Off(XZR, X9, 10);
+    Strh_Off(XZR, X9, 12); Strh_Off(X10, X9, 14);
+    Mov_Label(X9, NL(L_vpos2));
+    Mov_Imm64(X11, 0);                    // quirk: bash v="0"
+    Strh_Off(X11, X9, 0);  Strh_Off(X11, X9, 2);
+    Strh_Off(X10, X9, 4);  Strh_Off(X11, X9, 6);
+    Strh_Off(X10, X9, 8);  Strh_Off(X10, X9, 10);
+    Strh_Off(X11, X9, 12); Strh_Off(X10, X9, 14);
+    Mov_Label(X9, NL(L_vsh2));
+    Strh_Off(X10, X9, 0); Strh_Off(X10, X9, 2);
+    Strh_Off(X10, X9, 4); Strh_Off(X10, X9, 6);
+    // отложенные текстуры
+    Str_Pre(X20, XSP, -16);
+    Movz64(X20, 1, 0);
+    Lbl(L_ei_tupl);
+    Cmp_Imm(X20, 16);
+    Bcc(CC_GE, NL(L_ei_tupd));
+    Mov_Label(X9, NL(L_g_texp));
+    Lsl_Imm(X10, X20, 3); Add_Reg(X9, X9, X10);
+    Ldr_Off(X10, X9, 0);
+    Cbz(X10, NL(L_ei_tupn));
+    Mov_Reg(X0, X20); Bl(NL(L_tex_upload));
+    Lbl(L_ei_tupn);
+    Add_Imm(X20, X20, 1);
+    Jmp(NL(L_ei_tupl));
+    Lbl(L_ei_tupd);
+    Ldr_Post(X20, XSP, 16);
+    Mov_Label(X9, NL(L_g_eglok)); Mov_Imm64(X10, 1); Str_Off(X10, X9, 0);
+    Movz64(X10, 101, 0); Bl(NL(L_ev_write));                  // 'e' = egl ok
+    Ldr_Post(XLR, XSP, 16);
+    Ret();
+    Lbl(L_ei_fail);
+    Mov_Label(X9, NL(L_g_eglok)); Mov_Imm64(X10, -1); Str_Off(X10, X9, 0);
+    Movz64(X10, 70, 0); Bl(NL(L_ev_write));                   // 'F' = egl fail
+    Ldr_Post(XLR, XSP, 16);
+    Ret();
+    return 0;
+}
+
+// gl_texparam: LINEAR + CLAMP_TO_EDGE для bound-текстуры
+int emit_gl_texparam() {
+    Lbl(L_gl_texparam);
+    Str_Pre(XLR, XSP, -16);
+    Mov_Imm64(X0, 3553); Mov_Imm64(X1, 10241); Mov_Imm64(X2, 9729);
+    BlPlt(imp_index("glTexParameteri"));
+    Mov_Imm64(X0, 3553); Mov_Imm64(X1, 10240); Mov_Imm64(X2, 9729);
+    BlPlt(imp_index("glTexParameteri"));
+    Mov_Imm64(X0, 3553); Mov_Imm64(X1, 10242); Mov_Imm64(X2, 33071);
+    BlPlt(imp_index("glTexParameteri"));
+    Mov_Imm64(X0, 3553); Mov_Imm64(X1, 10243); Mov_Imm64(X2, 33071);
+    BlPlt(imp_index("glTexParameteri"));
+    Ldr_Post(XLR, XSP, 16);
+    Ret();
+    return 0;
+}
+
+// tex_upload(x0=индекс): gen+bind+params+teximage из g_texp/g_texwh
+int emit_tex_upload() {
+    Lbl(L_tex_upload);
+    Str_Pre(XLR, XSP, -16);
+    Str_Pre(X20, XSP, -16);
+    Str_Pre(X21, XSP, -16);
+    Str_Pre(XZR, XSP, -16);
+    Mov_Reg(X20, X0);
+    Lsl_Imm(X20, X20, 3);
+    Mov_Label(X21, NL(L_g_texh));
+    Add_Reg(X21, X21, X20);
+    Movz64(X0, 1, 0); Mov_Reg(X1, X21);
+    BlPlt(imp_index("glGenTextures"));
+    Mov_Imm64(X0, 3553); Ldr_Off(X1, X21, 0);
+    BlPlt(imp_index("glBindTexture"));
+    Bl(NL(L_gl_texparam));
+    Mov_Label(X9, NL(L_g_texwh)); Add_Reg(X9, X9, X20);
+    Ldr_Off(X10, X9, 0);
+    Lsl_Imm(X3, X10, 32); Lsr_Imm(X3, X3, 32);                // w
+    Lsr_Imm(X4, X10, 32);                                     // h
+    Mov_Label(X9, NL(L_g_texp)); Add_Reg(X9, X9, X20);
+    Ldr_Off(X10, X9, 0);                                      // pixels
+    Str_Pre(X10, XSP, -16);                                   // arg9
+    Mov_Imm64(X0, 3553); Movz64(X1, 0, 0); Mov_Imm64(X2, 0x80E1);
+    Movz64(X5, 0, 0); Mov_Imm64(X6, 0x80E1); Mov_Imm64(X7, 0x1401);
+    BlPlt(imp_index("glTexImage2D"));
+    Add_Imm(XSP, XSP, 16);
+    Ldr_Post(XZR, XSP, 16);
+    Ldr_Post(X21, XSP, 16);
+    Ldr_Post(X20, XSP, 16);
+    Ldr_Post(XLR, XSP, 16);
+    Ret();
+    return 0;
+}
+
+// вершина квада: dword px -> int16 ndc с клампом [-32768,32767]
+// isy: 0=x (ndc = px*KX-32768), 1=y (ndc = 32768-py*KY)
+int quad_vertex(int off, int kreg, int isy, int hwoff, int llo, int lok) {
+    Ldrw_Off(X26, X21, off);
+    Mul(X26, X26, kreg);
+    Mov_Imm64(X9, 32768);
+    if isy == 0 { Sub_Reg(X26, X26, X9); } else { Sub_Reg(X26, X9, X26); }
+    Cmp_Imm(X26, 32767);
+    Bcc(CC_LE, NL(llo));
+    Mov_Imm64(X26, 32767);
+    Lbl(llo);
+    Mov_Imm64(X9, 0);                     // quirk: bash v="0"
+    Cmp(X26, X9);
+    Bcc(CC_GE, NL(lok));
+    Mov_Reg(X26, X9);
+    Lbl(lok);
+    Mov_Label(X9, NL(L_vpos)); Strh_Off(X26, X9, hwoff);
+    return 0;
+}
+
+// gl_present(x0=fb): залить fb в tex0, квады из g_qptr/g_qn, оверлей, swap
+int emit_gl_present() {
+    Lbl(L_gl_present);
+    Str_Pre(XLR, XSP, -16);
+    Str_Pre(X20, XSP, -16);
+    Str_Pre(X21, XSP, -16);
+    Str_Pre(X23, XSP, -16);
+    Str_Pre(X24, XSP, -16);
+    Str_Pre(X25, XSP, -16);
+    Str_Pre(X26, XSP, -16);
+    Str_Pre(X27, XSP, -16);
+    Str_Pre(X28, XSP, -16);
+    Mov_Reg(X25, X0);
+    Mov_Label(X9, NL(L_g_m1)); Ldr_Off(X10, X9, 0);
+    Cbnz(X10, NL(L_gp_m1));
+    Mov_Imm64(X10, 1); Str_Off(X10, X9, 0);
+    Movz64(X10, 103, 0); Bl(NL(L_ev_write));                // 'g' = вошёл
+    Lbl(L_gp_m1);
+    Mov_Imm64(X0, 3553);
+    Mov_Label(X9, NL(L_g_tex0)); Ldr_Off(X1, X9, 0);
+    BlPlt(imp_index("glBindTexture"));
+    Str_Pre(X25, XSP, -16);                                   // pixels (arg9)
+    Mov_Imm64(X0, 3553); Movz64(X1, 0, 0);
+    Movz64(X2, 0, 0); Movz64(X3, 0, 0);
+    Mov_Imm64(X4, FBW); Mov_Imm64(X5, FBH);
+    Mov_Imm64(X6, 0x80E1); Mov_Imm64(X7, 0x1401);
+    BlPlt(imp_index("glTexSubImage2D"));
+    Add_Imm(XSP, XSP, 16);
+    Mov_Label(X9, NL(L_g_m2)); Ldr_Off(X10, X9, 0);
+    Cbnz(X10, NL(L_gp_m2));
+    Mov_Imm64(X10, 1); Str_Off(X10, X9, 0);
+    Movz64(X10, 116, 0); Bl(NL(L_ev_write));                // 't' = fb залит
+    Lbl(L_gp_m2);
+    Mov_Label(X9, NL(L_g_qn));   Ldr_Off(X23, X9, 0);
+    Mov_Label(X9, NL(L_g_qptr)); Ldr_Off(X24, X9, 0);
+    Movz64(X20, 0, 0);
+    Mov_Imm64(X27, 65536 / FBW);                              // KX
+    Mov_Imm64(X28, 65536 / FBH);                              // KY
+    Lbl(L_gp_ql);
+    Cmp(X20, X23);
+    Bcc(CC_GE, NL(L_gp_qd));
+    Mov_Imm64(X9, 40);
+    Mul(X21, X20, X9);
+    Add_Reg(X21, X21, X24);                                   // rec
+    quad_vertex(0,  X27, 0, 0,  L_vx0lo, L_vx0ok);
+    quad_vertex(4,  X28, 1, 2,  L_vy0lo, L_vy0ok);
+    quad_vertex(8,  X27, 0, 4,  L_vx1lo, L_vx1ok);
+    quad_vertex(12, X28, 1, 6,  L_vy1lo, L_vy1ok);
+    quad_vertex(16, X27, 0, 8,  L_vx2lo, L_vx2ok);
+    quad_vertex(20, X28, 1, 10, L_vy2lo, L_vy2ok);
+    quad_vertex(24, X27, 0, 12, L_vx3lo, L_vx3ok);
+    quad_vertex(28, X28, 1, 14, L_vy3lo, L_vy3ok);
+    // shade -> vsh x4
+    Ldrw_Off(X26, X21, 36);
+    Mov_Imm64(X9, 32767);
+    Mul(X26, X26, X9);
+    Lsr_Imm(X26, X26, 8);
+    Mov_Label(X9, NL(L_vsh));
+    Strh_Off(X26, X9, 0); Strh_Off(X26, X9, 2);
+    Strh_Off(X26, X9, 4); Strh_Off(X26, X9, 6);
+    // bind g_texh[tex]
+    Ldrw_Off(X26, X21, 32);
+    Mov_Label(X9, NL(L_g_texh));
+    Lsl_Imm(X10, X26, 3);
+    Add_Reg(X9, X9, X10);
+    Ldr_Off(X1, X9, 0);
+    Mov_Imm64(X0, 3553);
+    BlPlt(imp_index("glBindTexture"));
+    // атрибуты
+    Mov_Label(X9, NL(L_g_locp)); Ldr_Off(X0, X9, 0);
+    Movz64(X1, 2, 0); Mov_Imm64(X2, 5122); Movz64(X3, 1, 0); Movz64(X4, 0, 0);
+    Mov_Label(X5, NL(L_vpos));
+    BlPlt(imp_index("glVertexAttribPointer"));
+    Mov_Label(X9, NL(L_g_loct)); Ldr_Off(X0, X9, 0);
+    Movz64(X1, 2, 0); Mov_Imm64(X2, 5122); Movz64(X3, 1, 0); Movz64(X4, 0, 0);
+    Mov_Label(X5, NL(L_vuv));
+    BlPlt(imp_index("glVertexAttribPointer"));
+    Mov_Label(X9, NL(L_g_locs)); Ldr_Off(X0, X9, 0);
+    Movz64(X1, 1, 0); Mov_Imm64(X2, 5122); Movz64(X3, 1, 0); Movz64(X4, 0, 0);
+    Mov_Label(X5, NL(L_vsh));
+    BlPlt(imp_index("glVertexAttribPointer"));
+    Movz64(X0, 5, 0); Movz64(X1, 0, 0); Movz64(X2, 4, 0);     // TRIANGLE_STRIP
+    BlPlt(imp_index("glDrawArrays"));
+    Add_Imm(X20, X20, 1);
+    Jmp(NL(L_gp_ql));
+    Lbl(L_gp_qd);
+    // однократный маркер 'G'
+    Mov_Label(X9, NL(L_g_dbg3)); Ldr_Off(X10, X9, 0);
+    Cbnz(X10, NL(L_gp_nm));
+    Mov_Imm64(X10, 1); Str_Off(X10, X9, 0);
+    Movz64(X10, 71, 0); Bl(NL(L_ev_write));
+    Lbl(L_gp_nm);
+    Mov_Label(X9, NL(L_g_m3)); Ldr_Off(X10, X9, 0);
+    Cbnz(X10, NL(L_gp_m3));
+    Mov_Imm64(X10, 1); Str_Off(X10, X9, 0);
+    Movz64(X10, 113, 0); Bl(NL(L_ev_write));                // 'q'
+    Lbl(L_gp_m3);
+    // оверлей: fb-текстура на весь экран
+    Mov_Imm64(X0, 3553);
+    Mov_Label(X9, NL(L_g_tex0)); Ldr_Off(X1, X9, 0);
+    BlPlt(imp_index("glBindTexture"));
+    Mov_Label(X9, NL(L_g_locp)); Ldr_Off(X0, X9, 0);
+    Movz64(X1, 2, 0); Mov_Imm64(X2, 5122); Movz64(X3, 1, 0); Movz64(X4, 0, 0);
+    Mov_Label(X5, NL(L_vpos2));
+    BlPlt(imp_index("glVertexAttribPointer"));
+    Mov_Label(X9, NL(L_g_loct)); Ldr_Off(X0, X9, 0);
+    Movz64(X1, 2, 0); Mov_Imm64(X2, 5122); Movz64(X3, 1, 0); Movz64(X4, 0, 0);
+    Mov_Label(X5, NL(L_vuv));
+    BlPlt(imp_index("glVertexAttribPointer"));
+    Mov_Label(X9, NL(L_g_locs)); Ldr_Off(X0, X9, 0);
+    Movz64(X1, 1, 0); Mov_Imm64(X2, 5122); Movz64(X3, 1, 0); Movz64(X4, 0, 0);
+    Mov_Label(X5, NL(L_vsh2));
+    BlPlt(imp_index("glVertexAttribPointer"));
+    Movz64(X0, 5, 0); Movz64(X1, 0, 0); Movz64(X2, 4, 0);
+    BlPlt(imp_index("glDrawArrays"));
+    Mov_Label(X9, NL(L_g_dpy)); Ldr_Off(X0, X9, 0);
+    Mov_Label(X9, NL(L_g_surf)); Ldr_Off(X1, X9, 0);
+    BlPlt(imp_index("eglSwapBuffers"));
+    Mov_Label(X9, NL(L_g_m4)); Ldr_Off(X10, X9, 0);
+    Cbnz(X10, NL(L_gp_m4));
+    Mov_Imm64(X10, 1); Str_Off(X10, X9, 0);
+    Movz64(X10, 115, 0); Bl(NL(L_ev_write));                // 's' = swap done
+    Lbl(L_gp_m4);
+    Ldr_Post(X28, XSP, 16);
+    Ldr_Post(X27, XSP, 16);
+    Ldr_Post(X26, XSP, 16);
+    Ldr_Post(X25, XSP, 16);
+    Ldr_Post(X24, XSP, 16);
+    Ldr_Post(X23, XSP, 16);
+    Ldr_Post(X21, XSP, 16);
+    Ldr_Post(X20, XSP, 16);
+    Ldr_Post(XLR, XSP, 16);
+    Ret();
+    return 0;
+}
+
+// sys 17..20 + sys 3..16
+int emit_api_tail() {
+    // sys 17: gquads(ptr, n)
+    Lbl(L_api_gquads);
+    Ldr_Off(X9, X19, 8);
+    Mov_Label(X10, NL(L_g_qptr)); Str_Off(X9, X10, 0);
+    Ldr_Off(X9, X19, 0);
+    Mov_Label(X10, NL(L_g_qn)); Str_Off(X9, X10, 0);
+    Add_Imm(X19, X19, 16);
+    Ret();
+
+    // sys 18: gtex(ptr, w, h, id)
+    Lbl(L_api_gtex);
+    Ldr_Off(X10, X19, 0);                                     // id
+    Lsl_Imm(X10, X10, 3);
+    Mov_Label(X11, NL(L_g_texp));
+    Add_Reg(X11, X11, X10);
+    Ldr_Off(X9, X19, 24);                                     // ptr
+    Str_Off(X9, X11, 0);
+    Mov_Label(X11, NL(L_g_texwh));
+    Add_Reg(X11, X11, X10);
+    Ldr_Off(X9, X19, 16);                                     // w
+    Ldr_Off(X12, X19, 8);                                     // h
+    Lsl_Imm(X12, X12, 32);
+    Add_Reg(X9, X9, X12);                                     // w | h<<32
+    Str_Off(X9, X11, 0);
+    Mov_Label(X9, NL(L_g_eglok)); Ldr_Off(X10, X9, 0);
+    Cmp_Imm(X10, 1);
+    Bcc(CC_NE, NL(L_gt_done));
+    Str_Pre(XLR, XSP, -16);
+    Ldr_Off(X0, X19, 0);
+    Bl(NL(L_tex_upload));
+    Ldr_Post(XLR, XSP, 16);
+    Lbl(L_gt_done);
+    Add_Imm(X19, X19, 32);
+    Ret();
+
+    // sys 19: gok() -> 1 если GL готов
+    Lbl(L_api_gok);
+    Mov_Label(X9, NL(L_g_eglok)); Ldr_Off(X9, X9, 0);
+    Cmp_Imm(X9, 1);
+    Bcc(CC_NE, NL(L_gok0));
+    Movz64(X9, 1, 0);
+    Jmp(NL(L_gokd));
+    Lbl(L_gok0);
+    Movz64(X9, 0, 0);
+    Lbl(L_gokd);
+    Str_Pre(X9, X19, -8);
+    Ret();
+
+    // sys 20: gtexp() -> указатель на встроенный texblob
+    Lbl(L_api_gtexp);
+    Mov_Label(X9, NL(L_texblob));
+    Str_Pre(X9, X19, -8);
+    Ret();
+    Add_Imm(X19, X19, 8);
+    Ret();
+
+    // sys 3: alloc(size) -> ptr
+    Lbl(L_api_alloc);
+    Ldr_Off(X9, X19, 0);
+    Add_Imm(X9, X9, 15);
+    Lsr_Imm(X9, X9, 4);
+    Lsl_Imm(X9, X9, 4);
+    Mov_Label(X10, NL(L_g_heapp));
+    Ldr_Off(X11, X10, 0);
+    Cbnz(X11, NL(L_al_have));
+    Mov_Label(X11, NL(L_heap));
+    Str_Off(X11, X10, 0);
+    Lbl(L_al_have);
+    Add_Reg(X12, X11, X9);
+    Str_Off(X12, X10, 0);
+    Str_Off(X11, X19, 0);
+    Ret();
+
+    // sys 4: fwrite(path,ptr,len)
+    Lbl(L_api_fwrite);
+    Ldr_Off(X9,  X19, 16);
+    Ldr_Off(X10, X19, 8);
+    Ldr_Off(X11, X19, 0);
+    Mov_Imm64(X0, 0xFFFFFFFFFFFFFF9C);
+    Mov_Reg(X1, X9);
+    Mov_Imm64(X2, 0x241);
+    Mov_Imm64(X3, 420);
+    SysNr(NR_openat);
+    Cmp_Imm(X0, 0);
+    Bcc(CC_LT, NL(L_fw_fail));
+    Mov_Reg(X14, X0);
+    Mov_Reg(X1, X10);
+    Mov_Reg(X2, X11);
+    SysNr(NR_write);
+    Mov_Reg(X0, X14);
+    SysNr(NR_close);
+    Lbl(L_fw_fail);
+    Add_Imm(X19, X19, 24);
+    Ret();
+
+    // sys 5: fread(path) -> ptr size
+    Lbl(L_api_fread);
+    Ldr_Off(X9, X19, 0);
+    Mov_Imm64(X0, 0xFFFFFFFFFFFFFF9C);
+    Mov_Reg(X1, X9);
+    Movz64(X2, 0, 0); Movz64(X3, 0, 0);
+    SysNr(NR_openat);
+    Cmp_Imm(X0, 0);
+    Bcc(CC_LT, NL(L_fr_fail));
+    Mov_Reg(X14, X0);
+    Mov_Reg(X0, X14); Movz64(X1, 0, 0); Movz64(X2, 2, 0);
+    SysNr(NR_lseek);
+    Mov_Reg(X15, X0);
+    Mov_Reg(X0, X14); Movz64(X1, 0, 0); Movz64(X2, 0, 0);
+    SysNr(NR_lseek);
+    Mov_Label(X10, NL(L_g_heapp));
+    Ldr_Off(X11, X10, 0);
+    Cbnz(X11, NL(L_fr_hp));
+    Mov_Label(X11, NL(L_heap));
+    Str_Off(X11, X10, 0);
+    Lbl(L_fr_hp);
+    Mov_Reg(X0, X14); Mov_Reg(X1, X11); Mov_Reg(X2, X15);
+    SysNr(NR_read);
+    Add_Reg(X12, X11, X15);
+    Add_Imm(X12, X12, 16);
+    Str_Off(X12, X10, 0);
+    Mov_Reg(X0, X14);
+    SysNr(NR_close);
+    Add_Imm(X19, X19, 8);
+    Str_Pre(X11, X19, -8);
+    Str_Pre(X15, X19, -8);
+    Ret();
+    Lbl(L_fr_fail);
+    Add_Imm(X19, X19, 8);
+    Movz64(X9, 0, 0);
+    Str_Pre(X9, X19, -8);
+    Str_Pre(X9, X19, -8);
+    Ret();
+
+    // sys 6: nsocket(proto,ipBE,port) -> fd
+    Lbl(L_api_nsocket);
+    Ldr_Off(X9,  X19, 16);
+    Ldr_Off(X10, X19, 8);
+    Rev32(X10, X10);
+    Ldr_Off(X11, X19, 0);
+    Mov_Label(X12, NL(L_wsa_addr));
+    Movz64(X13, 2, 0);
+    Strh_Off(X13, X12, 0);
+    Rev16(X11, X11);
+    Strh_Off(X11, X12, 2);
+    Strw_Off(X10, X12, 4);
+    Str_Off(XZR, X12, 8);
+    Movz64(X0, 2, 0); Mov_Reg(X1, X9); Movz64(X2, 0, 0);
+    SysNr(NR_socket);
+    Cmp_Imm(X0, 0);
+    Bcc(CC_LT, NL(L_ns_fail));
+    Mov_Reg(X14, X0);
+    Mov_Reg(X0, X14);
+    Mov_Label(X1, NL(L_wsa_addr));
+    Movz64(X2, 16, 0);
+    SysNr(NR_connect);
+    Cmp_Imm(X0, 0);
+    Bcc(CC_LT, NL(L_ns_fail));
+    Mov_Label(X3, NL(L_wsa_opt));
+    Movz64(X5, 60, 0);
+    Str_Off(X5, X3, 0);
+    Mov_Reg(X0, X14);
+    Movz64(X1, 1, 0);
+    Movz64(X2, 20, 0);
+    Movz64(X4, 16, 0);
+    SysNr(NR_setsockopt);
+    Add_Imm(X19, X19, 16);
+    Str_Off(X14, X19, 0);
+    Ret();
+    Lbl(L_ns_fail);
+    Add_Imm(X19, X19, 16);
+    Str_Off(X0, X19, 0);
+    Ret();
+
+    // sys 7: nsend(fd,buf,len) -> sent | -errno
+    Lbl(L_api_nsend);
+    Ldr_Off(X0, X19, 16);
+    Ldr_Off(X1, X19, 8);
+    Ldr_Off(X2, X19, 0);
+    Movz64(X3, 0, 0); Movz64(X4, 0, 0); Movz64(X5, 0, 0);
+    SysNr(NR_sendto);
+    Add_Imm(X19, X19, 16);
+    Str_Off(X0, X19, 0);
+    Ret();
+
+    // sys 8: nrecv(fd,buf,max) — fd0 -> drain AInputQueue
+    Lbl(L_api_nrecv);
+    Str_Pre(XLR, XSP, -16);
+    Mov_Label(X9, NL(L_nr_state));
+    Ldr_Off(X10, X19, 8);                                     // buf
+    Str_Off(X10, X9, 0);
+    Ldr_Off(X10, X19, 0);                                     // max
+    Str_Off(X10, X9, 8);
+    Str_Off(XZR, X9, 16);                                     // n=0
+    Mov_Label(X9, NL(L_g_iq));
+    Ldr_Off(X11, X9, 0);
+    Mov_Label(X9, NL(L_g_iq_attached));
+    Ldr_Off(X10, X9, 0);
+    Cmp(X10, X11);
+    Bcc(CC_EQ, NL(L_ar_queue_attached));
+    Cbz(X10, NL(L_ar_attach));
+    Mov_Reg(X0, X10);
+    BlPlt(imp_index("AInputQueue_detachLooper"));
+    Mov_Label(X9, NL(L_g_iq_attached));
+    Str_Off(XZR, X9, 0);
+    Mov_Label(X9, NL(L_g_iq));
+    Ldr_Off(X11, X9, 0);
+    Lbl(L_ar_attach);
+    Cbz(X11, NL(L_ar_fin));
+    Mov_Reg(X0, X11);
+    Mov_Label(X9, NL(L_g_looper));
+    Ldr_Off(X1, X9, 0);
+    Cbz(X1, NL(L_ar_fin));
+    Movz64(X2, 1, 0);
+    Movz64(X3, 0, 0);
+    Movz64(X4, 0, 0);
+    BlPlt(imp_index("AInputQueue_attachLooper"));
+    Mov_Label(X9, NL(L_g_iq));
+    Ldr_Off(X10, X9, 0);
+    Mov_Label(X9, NL(L_g_iq_attached));
+    Str_Off(X10, X9, 0);
+    Movz64(X10, 97, 0);
+    Bl(NL(L_ev_write));                                         // 'a'
+    Lbl(L_ar_queue_attached);
+    Movz64(X0, 0, 0);
+    Movz64(X1, 0, 0);
+    Movz64(X2, 0, 0);
+    Movz64(X3, 0, 0);
+    BlPlt(imp_index("ALooper_pollOnce"));
+    Mov_Label(X9, NL(L_g_iq));
+    Ldr_Off(X11, X9, 0);
+    Cbz(X11, NL(L_ar_fin));
+    Lbl(L_ar_loop);
+    Mov_Label(X9, NL(L_nr_state));
+    Ldr_Off(X10, X9, 16);                                     // n
+    Add_Imm(X10, X10, 16);
+    Ldr_Off(X11, X9, 8);                                      // max
+    Cmp(X10, X11);
+    Bcc(CC_GT, NL(L_ar_fin));
+    Mov_Label(X9, NL(L_g_iq));
+    Ldr_Off(X0, X9, 0);
+    Cbz(X0, NL(L_ar_fin));
+    Mov_Label(X1, NL(L_ev_slot));
+    BlPlt(imp_index("AInputQueue_getEvent"));
+    Cmp_Imm(X0, 0);
+    Bcc(CC_NE, NL(L_ar_fin));
+    Mov_Label(X9, NL(L_ev_slot));
+    Ldr_Off(X0, X9, 0);
+    BlPlt(imp_index("AInputEvent_getType"));
+    // debug: тип события в events.bin
+    Mov_Reg(X17, X0);
+    Add_Imm(X10, X0, 48);                                     // '0'+type
+    Bl(NL(L_ev_write));
+    Mov_Reg(X0, X17);
+    Cmp_Imm(X0, 2);
+    Bcc(CC_NE, NL(L_ar_finev));
+    Mov_Label(X9, NL(L_ev_slot));
+    Ldr_Off(X0, X9, 0);
+    BlPlt(imp_index("AMotionEvent_getAction"));
+    Movz64(X9, 0xFF, 0);
+    And_Reg(X0, X0, X9);
+    Cmp_Imm(X0, 2);
+    Bcc(CC_GT, NL(L_ar_finev));                               // только DOWN/UP/MOVE
+    Add_Imm(X15, X0, 1);                                      // type = action+1
+    Mov_Label(X9, NL(L_nr_state));
+    Str_Off(X15, X9, 24);                                     // keep across NDK calls
+    Mov_Label(X9, NL(L_ev_slot));
+    Ldr_Off(X0, X9, 0);
+    Movz64(X1, 0, 0);
+    BlPlt(imp_index("AMotionEvent_getX"));
+    FcvtzsS(X14, 0);                                          // x
+    Mov_Label(X9, NL(L_nr_state));
+    Str_Off(X14, X9, 32);                                     // x0-x18 are caller-saved
+    Mov_Label(X9, NL(L_ev_slot));
+    Ldr_Off(X0, X9, 0);
+    Movz64(X1, 0, 0);
+    BlPlt(imp_index("AMotionEvent_getY"));
+    FcvtzsS(X9, 0);
+    Lsl_Imm(X9, X9, 32);                                      // y<<32
+    Mov_Label(X10, NL(L_nr_state));
+    Ldr_Off(X14, X10, 32);
+    Orr_Reg(X9, X9, X14);                                     // x | y<<32
+    Ldr_Off(X15, X10, 24);
+    Ldr_Off(X11, X10, 16);                                    // n
+    Ldr_Off(X12, X10, 0);                                     // buf
+    Add_Reg(X12, X12, X11);                                   // buf+n
+    Strw_Off(X15, X12, 0);
+    Strw_Off(XZR, X12, 4);
+    Str_Off(X9, X12, 8);
+    Add_Imm(X11, X11, 16);
+    Str_Off(X11, X10, 16);                                    // n += 16
+    Lbl(L_ar_finev);
+    Mov_Label(X9, NL(L_g_iq));
+    Ldr_Off(X0, X9, 0);
+    Mov_Label(X9, NL(L_ev_slot));
+    Ldr_Off(X1, X9, 0);
+    Movz64(X2, 1, 0);
+    BlPlt(imp_index("AInputQueue_finishEvent"));
+    Jmp(NL(L_ar_loop));
+    Lbl(L_ar_fin);
+    Mov_Label(X9, NL(L_nr_state));
+    Ldr_Off(X13, X9, 16);
+    Ldr_Post(XLR, XSP, 16);
+    Add_Imm(X19, X19, 16);
+    Str_Off(X13, X19, 0);
+    Ret();
+
+    // sys 9: nclose(fd) -> 0|-errno
+    Lbl(L_api_nclose);
+    Ldr_Off(X0, X19, 0);
+    SysNr(NR_close);
+    Str_Off(X0, X19, 0);
+    Ret();
+
+    // sys 10: nexec(cmd asciiz) -> exitcode
+    Lbl(L_api_nexec);
+    Ldr_Off(X9, X19, 0);
+    Mov_Label(X10, NL(L_nx_argv));
+    Mov_Label(X11, NL(L_nx_sh));
+    Str_Off(X11, X10, 0);
+    Mov_Label(X11, NL(L_nx_c));
+    Str_Off(X11, X10, 8);
+    Str_Off(X9, X10, 16);
+    Str_Off(XZR, X10, 24);
+    Movz64(X0, 17, 0);
+    Movz64(X1, 0, 0);
+    Movz64(X2, 0, 0);
+    Movz64(X3, 0, 0);
+    Movz64(X4, 0, 0);
+    SysNr(NR_clone);
+    Cmp_Imm(X0, 0);
+    Bcc(CC_EQ, NL(L_nx_child));
+    Mov_Label(X1, NL(L_nx_status));
+    Movz64(X2, 0, 0);
+    Movz64(X3, 0, 0);
+    SysNr(NR_wait4);
+    Mov_Label(X10, NL(L_nx_status));
+    Ldr_Off(X11, X10, 0);
+    Lsr_Imm(X11, X11, 8);
+    Movz64(X12, 255, 0);
+    And_Reg(X11, X11, X12);
+    Str_Off(X11, X19, 0);
+    Ret();
+    Lbl(L_nx_child);
+    Mov_Label(X0, NL(L_nx_sh));
+    Mov_Label(X1, NL(L_nx_argv));
+    Movz64(X2, 0, 0);
+    SysNr(NR_execve);
+    Neg(X0, X0);
+    SysNr(NR_exit_group);
+
+    // sys 11: nsleep(ms)
+    Lbl(L_api_nsleep);
+    Ldr_Off(X9, X19, 0);
+    Movz64(X12, 1000, 0);
+    Udiv(X10, X9, X12);
+    Msub(X11, X10, X12, X9);
+    Mov_Label(X13, NL(L_tspec));
+    Str_Off(X10, X13, 0);
+    Mov_Imm64(X14, 1000000);
+    Mul(X11, X11, X14);
+    Str_Off(X11, X13, 8);
+    Mov_Reg(X0, X13);
+    Movz64(X1, 0, 0);
+    SysNr(NR_nanosleep);
+    Add_Imm(X19, X19, 8);
+    Ret();
+
+    // sys 12: ntime() -> ms (CLOCK_MONOTONIC)
+    Lbl(L_api_ntime);
+    Movz64(X0, 1, 0);
+    Mov_Label(X1, NL(L_tspec));
+    SysNr(NR_clock_gettime);
+    Mov_Label(X10, NL(L_tspec));
+    Ldr_Off(X11, X10, 0);
+    Ldr_Off(X12, X10, 8);
+    Mov_Imm64(X13, 1000);
+    Mul(X11, X11, X13);
+    Mov_Imm64(X13, 1000000);
+    Udiv(X12, X12, X13);
+    Add_Reg(X11, X11, X12);
+    Str_Pre(X11, X19, -8);
+    Ret();
+
+    // sys 13: fappend(path,ptr,len)
+    Lbl(L_api_fappend);
+    Ldr_Off(X9,  X19, 16);
+    Ldr_Off(X10, X19, 8);
+    Ldr_Off(X11, X19, 0);
+    Mov_Imm64(X0, 0xFFFFFFFFFFFFFF9C);
+    Mov_Reg(X1, X9);
+    Mov_Imm64(X2, 0x441);
+    Mov_Imm64(X3, 420);
+    SysNr(NR_openat);
+    Cmp_Imm(X0, 0);
+    Bcc(CC_LT, NL(L_fa_fail));
+    Mov_Reg(X14, X0);
+    Mov_Reg(X1, X10);
+    Mov_Reg(X2, X11);
+    SysNr(NR_write);
+    Mov_Reg(X0, X14);
+    SysNr(NR_close);
+    Lbl(L_fa_fail);
+    Add_Imm(X19, X19, 24);
+    Ret();
+
+    // sys 14: nlisten(port,backlog) -> fd | -errno
+    Lbl(L_api_nlisten);
+    Ldr_Off(X9,  X19, 8);
+    Ldr_Off(X10, X19, 0);
+    Mov_Label(X12, NL(L_wsa_addr));
+    Movz64(X13, 2, 0);
+    Strh_Off(X13, X12, 0);
+    Rev16(X9, X9);
+    Strh_Off(X9, X12, 2);
+    Strw_Off(XZR, X12, 4);
+    Str_Off(XZR, X12, 8);
+    Movz64(X0, 2, 0); Movz64(X1, 1, 0); Movz64(X2, 0, 0);
+    SysNr(NR_socket);
+    Cmp_Imm(X0, 0);
+    Bcc(CC_LT, NL(L_nl_fail));
+    Mov_Reg(X14, X0);
+    Mov_Label(X3, NL(L_wsa_opt));
+    Movz64(X5, 1, 0);
+    Strw_Off(X5, X3, 0);
+    Mov_Reg(X0, X14);
+    Movz64(X1, 1, 0);
+    Movz64(X2, 2, 0);
+    Movz64(X4, 4, 0);
+    SysNr(NR_setsockopt);
+    Mov_Reg(X0, X14);
+    Mov_Label(X1, NL(L_wsa_addr));
+    Movz64(X2, 16, 0);
+    SysNr(NR_bind);
+    Cmp_Imm(X0, 0);
+    Bcc(CC_LT, NL(L_nl_fail));
+    Mov_Reg(X0, X14);
+    Mov_Reg(X1, X10);
+    SysNr(NR_listen);
+    Cmp_Imm(X0, 0);
+    Bcc(CC_LT, NL(L_nl_fail));
+    Add_Imm(X19, X19, 8);
+    Str_Off(X14, X19, 0);
+    Ret();
+    Lbl(L_nl_fail);
+    Add_Imm(X19, X19, 8);
+    Str_Off(X0, X19, 0);
+    Ret();
+
+    // sys 15: naccept(listenfd) -> connfd | -errno
+    Lbl(L_api_naccept);
+    Ldr_Off(X0, X19, 0);
+    Movz64(X1, 0, 0);
+    Movz64(X2, 0, 0);
+    SysNr(NR_accept);
+    Cmp_Imm(X0, 0);
+    Bcc(CC_LT, NL(L_na_fail));
+    Mov_Reg(X14, X0);
+    Mov_Label(X3, NL(L_wsa_opt));
+    Movz64(X5, 60, 0);
+    Str_Off(X5, X3, 0);
+    Mov_Reg(X0, X14);
+    Movz64(X1, 1, 0);
+    Movz64(X2, 20, 0);
+    Movz64(X4, 16, 0);
+    SysNr(NR_setsockopt);
+    Str_Off(X14, X19, 0);
+    Ret();
+    Lbl(L_na_fail);
+    Str_Off(X0, X19, 0);
+    Ret();
+
+    // sys 16: nargv() -> 0 (в .so argv нет)
+    Lbl(L_api_nargv);
+    Movz64(X9, 0, 0);
+    Str_Pre(X9, X19, -8);
+    Ret();
+    return 0;
+}
+
+// ---------- SYSNAME: sys n -> метка ----------
+int sysname(int n) {
+    if n == 0 { return L_sys_exit; }
+    if n == 1 { return L_api_print; }   if n == 2 { return L_api_pint; }
+    if n == 3 { return L_api_alloc; }   if n == 4 { return L_api_fwrite; }
+    if n == 5 { return L_api_fread; }   if n == 6 { return L_api_nsocket; }
+    if n == 7 { return L_api_nsend; }   if n == 8 { return L_api_nrecv; }
+    if n == 9 { return L_api_nclose; }  if n == 10 { return L_api_nexec; }
+    if n == 11 { return L_api_nsleep; } if n == 12 { return L_api_ntime; }
+    if n == 13 { return L_api_fappend; }
+    if n == 14 { return L_api_nlisten; }
+    if n == 15 { return L_api_naccept; }
+    if n == 16 { return L_api_nargv; }
+    if n == 17 { return L_api_gquads; } if n == 18 { return L_api_gtex; }
+    if n == 19 { return L_api_gok; }    if n == 20 { return L_api_gtexp; }
+    return L_op_bad;
+}
+
+// ---------- трансляция .nb -> aarch64 (порт v2emit.sh) ----------
+byte* BIN; int CSZ; int DSZ; int CODE0; int DATA0;
+byte* JT;                                    // метки-мишени переходов
+int LOCUSE; int LOCADDR; int GUSE; int PLOC; int FPROMO;
+int CURF;
+int V3; int PCDUMP;                                      // 1 = промоушн вкл
+
+int bin32(int p) { return ldb(BIN+p) | (ldb(BIN+p+1) << 8) | (ldb(BIN+p+2) << 16) | (ldb(BIN+p+3) << 24); }
+int bin64(int p) { int v; int i; v = 0; i = 0; while i < 8 { v = v | (ldb(BIN+p+i) << (i*8)); i = i + 1; } return v; }
+int sgn32(int p) { int v; v = bin32(p); if v >= 2147483648 { v = v - 4294967296; } return v; }
+int lkey(int f, int off) { return f * 4294967296 + (off & 0xFFFFFFFF); }
+int loff(int lk) { int o; o = lk & 0xFFFFFFFF; if o >= 2147483648 { o = o - 4294967296; } return o; }
+
+// fpromo: func -> packed regs (r0|r1<<8|r2<<16) до 3
+int fp_append(int f, int r) {
+    int p; int c;
+    p = im_get(FPROMO, f, 0);
+    if p == 0 { p = alloc(8 * 72); *(p) = 0; im_put(FPROMO, f, p); }
+    c = *(p);
+    *(p + 8 + c * 8) = r;
+    *(p) = c + 1;
+}
+int fp_cnt(int f) { int p; p = im_get(FPROMO, f, 0); if p == 0 { return 0; } return *(p); }
+int fp_reg(int f, int i) { int p; p = im_get(FPROMO, f, 0); if p == 0 { return 0; } return *(p + 8 + i * 8); }
+
+int analyze() {                            // JT + LOCUSE/LOCADDR/GUSE
+    int pc; int op; int t; int off;
+    int* fstack; int fnd;
+    fstack = alloc(CSZ * 8 + 64); fnd = 0;
+    pc = 0;
+    while pc < CSZ {
+        op = ldb(BIN + CODE0 + pc);
+        if op == 0x20 || op == 0x21 || op == 0x22 || op == 0x23 {
+            t = pc + 5 + sgn32(CODE0 + pc + 1); stb(JT + t, 1);
+            if op == 0x23 { stb(JT + pc + 5, 1); }
+            pc = pc + 5;
+        }
+        else if op == 0x01 { pc = pc + 9; }
+        else if op == 0x02 || op == 0x30 { pc = pc + 2; }
+        else if op == 0x03 { off = bin32(CODE0+pc+1); im_add1(GUSE, off); pc = pc + 5; }
+        else if op == 0x33 { *(fstack + fnd*8) = pc; fnd = fnd + 1; pc = pc + 5; }
+        else if op == 0x36 { if fnd > 0 { fnd = fnd - 1; } pc = pc + 5; }
+        else if op == 0x34 || op == 0x35 {
+            if fnd > 0 { off = sgn32(CODE0+pc+1); im_add1(LOCUSE, lkey(*(fstack + (fnd-1)*8), off)); }
+            pc = pc + 5;
+        }
+        else if op == 0x37 {
+            if fnd > 0 { off = sgn32(CODE0+pc+1); im_put(LOCADDR, lkey(*(fstack + (fnd-1)*8), off), 1); }
+            pc = pc + 5;
+        }
+        else if op == 0x38 { pc = pc + 5; }
+        else { pc = pc + 1; }
+    }
+    return 0;
+}
+
+// ---- топ-N по "cnt key" с семантикой bash `sort -rn`:
+// desc по val; при равном val — desc по СТРОКЕ ключа ("f:off" / "off") ----
+int im_collect(int m, int skip, int* outk, int* outv) {
+    int i; int n; int k; int key; int val;
+    n = 0; key = *(m); val = *(m + 8);
+    i = 0;
+    while i < *(m + 16) {
+        if *(key + i*8) != -1 {
+            k = *(key + i*8);
+            if skip == 0 {
+                outk[n] = k; outv[n] = *(val + i*8); n = n + 1;
+            } else {
+                if im_has(skip, k) == 0 {
+                    outk[n] = k; outv[n] = *(val + i*8); n = n + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return n;
+}
+int ndig(int v) { int n; n = 1; while v >= 10 { v = v / 10; n = n + 1; } return n; }
+int pow10(int k) { int r; r = 1; while k > 0 { r = r * 10; k = k - 1; } return r; }
+// лексикографическое сравнение decimal-строк a,b (учёт '-' = 45)
+int deccmp(int a, int b) {
+    int na; int nb; int i; int da; int db;
+    if a < 0 { if b < 0 { return deccmp(0 - a, 0 - b); } return -1; }
+    if b < 0 { return 1; }
+    na = ndig(a); nb = ndig(b);
+    i = 0;
+    while i < na && i < nb {
+        da = (a / pow10(na - 1 - i)) % 10; db = (b / pow10(nb - 1 - i)) % 10;
+        if da != db { return da - db; }
+        i = i + 1;
+    }
+    return na - nb;
+}
+// glibc collation (ru_RU.UTF-8) для строки "f:off":
+// primary: только цифры dec(f)++dec(|off|); tiebreak: посимвольно, alnum > punct
+int dig_at(int f, int off, int k) {
+    int nf; nf = ndig(f);
+    if k < nf { return (f / pow10(nf - 1 - k)) % 10; }
+    k = k - nf;
+    if off < 0 { off = 0 - off; }
+    if k < ndig(off) { return (off / pow10(ndig(off) - 1 - k)) % 10; }
+    return -1;
+}
+int sc_at(int f, int off, int k) {
+    int nf; nf = ndig(f);
+    if k < nf { return 4096 + 48 + (f / pow10(nf - 1 - k)) % 10; }
+    k = k - nf;
+    if k == 0 { return 58; }
+    k = k - 1;
+    if off < 0 { if k == 0 { return 45; } k = k - 1; off = 0 - off; }
+    if k < ndig(off) { return 4096 + 48 + (off / pow10(ndig(off) - 1 - k)) % 10; }
+    return -1;
+}
+int lkeycmp(int ka, int kb) {
+    int fa; int fb; int oa; int ob; int i; int ca; int cb;
+    fa = ka / 4294967296; fb = kb / 4294967296;
+    oa = loff(ka); ob = loff(kb);
+    i = 0;
+    while i < 24 {
+        ca = dig_at(fa, oa, i); cb = dig_at(fb, ob, i);
+        if ca != cb { return ca - cb; }
+        if ca < 0 { break; }
+        i = i + 1;
+    }
+    i = 0;
+    while i < 24 {
+        ca = sc_at(fa, oa, i); cb = sc_at(fb, ob, i);
+        if ca != cb { return ca - cb; }
+        if ca < 0 { break; }
+        i = i + 1;
+    }
+    return 0;
+}
+// isf: 1 = ключи lkey "f:off"; 0 = ключи "off"
+int im_top(int m, int* outk, int maxn, int skip, int isf, int* tmpv) {
+    int n; int i; int j; int bk; int bv;
+    n = im_collect(m, skip, outk, tmpv);
+    // сортировка выбором: desc (val, keystr)
+    i = 0;
+    while i < n {
+        j = i + 1; bv = i;
+        while j < n {
+            if tmpv[j] > tmpv[bv] { bv = j; }
+            else if tmpv[j] == tmpv[bv] {
+                if isf != 0 { if lkeycmp(outk[j], outk[bv]) > 0 { bv = j; } }
+                else { if deccmp(outk[j], outk[bv]) > 0 { bv = j; } }
+            }
+            j = j + 1;
+        }
+        if bv != i { bk = outk[i]; outk[i] = outk[bv]; outk[bv] = bk; bk = tmpv[i]; tmpv[i] = tmpv[bv]; tmpv[bv] = bk; }
+        i = i + 1;
+    }
+    if n > maxn { return maxn; }
+    return n;
+}
+
+// bash hashlib.c: FNV-1 32bit над строкой ключа; declare -A -> ASSOC_HASH_BUCKETS=1024, grow x4 при n>=2*nb
+int fnv_dec(int h, int v) {                // скормить десятичную строку v в FNV-1
+    int nd; int i;
+    if v < 0 { h = ((h * 16777619) & 0xFFFFFFFF) ^ 45; v = 0 - v; }
+    nd = ndig(v); i = 0;
+    while i < nd {
+        h = ((h * 16777619) & 0xFFFFFFFF) ^ (48 + (v / pow10(nd - 1 - i)) % 10);
+        i = i + 1;
+    }
+    return h;
+}
+int fnv_lkey(int lk) {                     // хэш строки "f:off"
+    int h; int f;
+    f = lk / 4294967296;
+    h = ((fnv_dec(2166136261, f) * 16777619) & 0xFFFFFFFF) ^ 58;
+    return fnv_dec(h, loff(lk));
+}
+// порядок итерации bash "${!A[@]}" над массивом ключей в порядке вставки
+int* bash_order(int* keys, int n, int isf) {
+    int nb; int i; int b; int h; int idx; int nb2; int nbk; int m; int tmp;
+    int* head; int* nxt; int* hval; int* nh; int* out;
+    nb = 1024;
+    head = alloc(8 * nb); nxt = alloc(8 * (n + 8)); hval = alloc(8 * (n + 8));
+    i = 0; while i < nb { head[i] = -1; i = i + 1; }
+    i = 0;
+    while i < n {
+        if i >= nb * 2 {                   // grow: рехэш в nb*4, prepend в новые цепочки
+            nb2 = nb * 4;
+            nh = alloc(8 * nb2); b = 0; while b < nb2 { nh[b] = -1; b = b + 1; }
+            b = 0;
+            while b < nb {
+                idx = head[b];
+                while idx >= 0 {
+                    nbk = hval[idx] & (nb2 - 1);
+                    tmp = nxt[idx];
+                    nxt[idx] = nh[nbk]; nh[nbk] = idx;
+                    idx = tmp;
+                }
+                b = b + 1;
+            }
+            nb = nb2; head = nh;
+        }
+        if isf != 0 { h = fnv_lkey(keys[i]); } else { h = fnv_dec(2166136261, keys[i]); }
+        hval[i] = h; b = h & (nb - 1);
+        nxt[i] = head[b]; head[b] = i;
+        i = i + 1;
+    }
+    out = alloc(8 * (n + 8)); m = 0; b = 0;
+    while b < nb {
+        idx = head[b];
+        while idx >= 0 { out[m] = keys[idx]; m = m + 1; idx = nxt[idx]; }
+        b = b + 1;
+    }
+    return out;
+}
+int promote() {                            // назначение регистров (v3)
+    int* keys; int* vals; int* pins; int n; int i; int f; int lastf; int cnt; int cnt2; int off; int pk; int pn;
+    keys = alloc(8 * 65536); vals = alloc(8 * 65536); pins = alloc(8 * 65536);
+    // локалы: весь отсортированный список (LPOOL=26,27,28 — 3 на функцию)
+    n = im_top(LOCUSE, keys, 65000, LOCADDR, 1, vals);
+    lastf = -1; i = 0;
+    cnt = 0; pn = 0;
+    while cnt < n {
+        int lk; lk = keys[cnt];
+        f = lk / 4294967296;
+        if f != lastf { i = 0; lastf = f; }
+        if i < 3 {
+            int r; r = 26 + i;              // LPOOL = 26 27 28
+            im_put(PLOC, lk, r); pins[pn] = lk; pn = pn + 1;
+            fp_append(f, r);
+            i = i + 1;
+        }
+        cnt = cnt + 1;
+    }
+    PORD = bash_order(pins, pn, 1); PNORD = pn;
+    // глобалы: топ-3 -> GPOOL 23 24 25
+    n = im_top(GUSE, keys, 3, 0, 0, vals);
+    i = 0;
+    while i < n {
+        im_put(GMAP, keys[i], 23 + i);
+        i = i + 1;
+    }
+    GORD = bash_order(keys, n, 0); GNORD = n;
+    prn("v3: locals="); pint(*(PLOC + 24)); prn(" globals="); pint(*(GMAP + 24));
+    prn(" GMAP=["); i = 0;
+    while i < *(GMAP + 16) {
+        if *(*(GMAP) + i*8) != -1 { pint(*(*(GMAP) + i*8)); prn("->x"); pint(*(*(GMAP + 8) + i*8)); prn(" "); }
+        i = i + 1;
+    }
+    prn("]\n");
+    return 0;
+}
+
+int top2() { if VD > 1 { return VStag[VD-2]; } return -1; }
+int top1() { if VD > 0 { return VStag[VD-1]; } return -1; }
+
+int translate() {
+    int pc; int op; int t; int v; int off; int imm; int n; int i;
+    int sa; int sb; int s; int ra; int rb; int rv; int sh; int vv; int pk; int r;
+    pc = 0;
+    while pc < CSZ {
+        if ldb(JT + pc) != 0 { gsync(); vflush(); }
+        Lpc(pc);
+        op = ldb(BIN + CODE0 + pc);
+        if PCDUMP != 0 { pint(pc); prn(":"); pint(CN); prn("\n"); }            // debug pc->CN map
+        if op == 0x00 { Movz64(X0, 0, 0); Jmp(NL(L_api_exit)); pc = pc + 1; }
+        else if op == 0x01 { v = bin64(CODE0+pc+1); vpush(ST_C, v); if PCDUMP != 0 { prn("  pushd="); pint(v); prn("\n"); } pc = pc + 9; }
+        else if op == 0x02 { v = ldb(BIN+CODE0+pc+1); if v >= 128 { v = v - 256; } vpush(ST_C, v); pc = pc + 2; }
+        else if op == 0x03 { off = bin32(CODE0+pc+1); vpush(ST_A, off); pc = pc + 5; }
+        else if op == 0x04 {
+            if VD == 0 { Add_Imm(X19, X19, 8); }
+            else { s = VStag[VD-1]; if s == ST_R || s == ST_H { vfree(VSval[VD-1]); } VD = VD - 1; }
+            pc = pc + 1;
+        }
+        else if op == 0x05 {
+            if VD == 0 {
+                valloc(); if RVR < 0 { RVR = X13; }
+                Ldr_Off(RVR, X19, 0); vpush(ST_R, RVR);
+            } else {
+                s = VStag[VD-1];
+                if s == ST_R || s == ST_H {
+                    valloc(); if RVR < 0 { RVR = X13; }
+                    Mov_Reg(RVR, VSval[VD-1]); vpush(s, RVR);
+                } else { vpush(s, VSval[VD-1]); }
+            }
+            pc = pc + 1;
+        }
+        else if op == 0x06 {
+            if VD < 2 {
+                vflush();
+                Ldr_Off(X9, X19, 0); Ldr_Off(X10, X19, 8);
+                Str_Off(X10, X19, 0); Str_Off(X9, X19, 8);
+            } else {
+                s = VSval[VD-1]; t = VStag[VD-1];
+                VStag[VD-1] = VStag[VD-2]; VSval[VD-1] = VSval[VD-2];
+                VStag[VD-2] = t; VSval[VD-2] = s;
+            }
+            pc = pc + 1;
+        }
+        else if op == 0x07 {
+            if VD < 2 {
+                valloc(); if RVR < 0 { RVR = X13; }
+                Ldr_Off(RVR, X19, (1-VD)*8); vpush(ST_R, RVR);
+            } else {
+                s = VStag[VD-2];
+                if s == ST_R || s == ST_H {
+                    valloc(); if RVR < 0 { RVR = X13; }
+                    Mov_Reg(RVR, VSval[VD-2]); vpush(s, RVR);
+                } else { vpush(s, VSval[VD-2]); }
+            }
+            pc = pc + 1;
+        }
+        else if op == 0x10 {
+            sa = top2(); sb = top1();
+            if sa == ST_C && sb == ST_C { VD = VD - 2; vpush(ST_C, VSval[VD] + VSval[VD+1]); }
+            else if sa == ST_A && sb == ST_C { VD = VD - 2; vpush(ST_A, VSval[VD] + VSval[VD+1]); }
+            else if sa == ST_C && sb == ST_A { VD = VD - 2; vpush(ST_A, VSval[VD] + VSval[VD+1]); }
+            else if sb == ST_C {
+                vv = VSval[VD-1]; VD = VD - 1; vpop(); AddI64(VPR, vv); vpush(ST_R, VPR);
+            }
+            else if sa == ST_C {
+                vpop(); rb = VPR; AddI64(rb, VSval[VD-1]);
+                VD = VD - 1; vpush(ST_R, rb);
+            }
+            else { vbin2(0); }
+            vres(sa, sb); pc = pc + 1;
+        }
+        else if op == 0x11 {
+            sa = top2(); sb = top1();
+            if sa == ST_C && sb == ST_C { VD = VD - 2; vpush(ST_C, VSval[VD] - VSval[VD+1]); }
+            else if sa == ST_A && sb == ST_C { VD = VD - 2; vpush(ST_A, VSval[VD] - VSval[VD+1]); }
+            else if sb == ST_C {
+                vv = VSval[VD-1]; VD = VD - 1; vpop(); AddI64(VPR, 0 - vv); vpush(ST_R, VPR);
+            }
+            else { vbin2(1); }
+            vres(sa, sb); pc = pc + 1;
+        }
+        else if op == 0x12 {
+            sa = top2(); sb = top1();
+            if sa == ST_C && sb == ST_C { VD = VD - 2; vpush(ST_C, VSval[VD] * VSval[VD+1]); }
+            else if sb == ST_C && VSval[VD-1] > 0 && (VSval[VD-1] & (VSval[VD-1] - 1)) == 0 {
+                sh = 0; vv = VSval[VD-1];
+                while vv > 1 { vv = vv >> 1; sh = sh + 1; }
+                VD = VD - 1;
+                vpop(); Lsl_Imm(VPR, VPR, sh); vpush(ST_R, VPR);
+            }
+            else { vbin2(2); }
+            vres(sa, sb); pc = pc + 1;
+        }
+        else if op == 0x13 {
+            sa = top2(); sb = top1();
+            if sa == ST_C && sb == ST_C && VSval[VD-1] != 0 { VD = VD - 2; vpush(ST_C, VSval[VD] / VSval[VD+1]); }
+            else { vbin2(3); }
+            vres(sa, sb); pc = pc + 1;
+        }
+        else if op == 0x14 {
+            sa = top2(); sb = top1();
+            if sa == ST_C && sb == ST_C && VSval[VD-1] != 0 { VD = VD - 2; vpush(ST_C, VSval[VD] % VSval[VD+1]); }
+            else {
+                vpop(); rb = VPR; vpop(); ra = VPR;
+                Sdiv(X12, ra, rb); Msub(ra, X12, rb, ra);
+                vfree(rb); vpush(ST_R, ra);
+            }
+            vres(sa, sb); pc = pc + 1;
+        }
+        else if op == 0x15 {
+            s = top1();
+            if s == ST_C { VSval[VD-1] = 0 - VSval[VD-1]; }
+            else { vpop(); Neg(VPR, VPR); vpush(ST_R, VPR); }
+            pc = pc + 1;
+        }
+        else if op == 0x16 {
+            sa = top2(); sb = top1();
+            if sa == ST_C && sb == ST_C { VD = VD - 2; vpush(ST_C, VSval[VD] & VSval[VD+1]); }
+            else { vbin2(4); }
+            vres(sa, sb); pc = pc + 1;
+        }
+        else if op == 0x17 {
+            sa = top2(); sb = top1();
+            if sa == ST_C && sb == ST_C { VD = VD - 2; vpush(ST_C, VSval[VD] | VSval[VD+1]); }
+            else { vbin2(5); }
+            vres(sa, sb); pc = pc + 1;
+        }
+        else if op == 0x18 {
+            sa = top2(); sb = top1();
+            if sa == ST_C && sb == ST_C { VD = VD - 2; vpush(ST_C, VSval[VD] ^ VSval[VD+1]); }
+            else { vbin2(6); }
+            vres(sa, sb); pc = pc + 1;
+        }
+        else if op == 0x19 {
+            s = top1();
+            if s == ST_C { VSval[VD-1] = 0 - VSval[VD-1] - 1; }
+            else { vpop(); Mvn(VPR, VPR); vpush(ST_R, VPR); }
+            pc = pc + 1;
+        }
+        else if op == 0x1A { vcmp(CC_EQ); pc = pc + 1; }
+        else if op == 0x1B { vcmp(CC_NE); pc = pc + 1; }
+        else if op == 0x1C { vcmp(CC_LT); pc = pc + 1; }
+        else if op == 0x1D { vcmp(CC_LE); pc = pc + 1; }
+        else if op == 0x1E { vcmp(CC_GT); pc = pc + 1; }
+        else if op == 0x1F { vcmp(CC_GE); pc = pc + 1; }
+        else if op == 0x20 {
+            t = pc + 5 + sgn32(CODE0+pc+1);
+            gsync(); vflush(); Jmp(t); pc = pc + 5;
+        }
+        else if op == 0x21 {
+            t = pc + 5 + sgn32(CODE0+pc+1);
+            if VD == 0 { gsync(); Ldr_Post(X9, X19, 8); Cbz(X9, t); }
+            else {
+                s = VStag[VD-1]; v = VSval[VD-1]; VD = VD - 1;
+                if s == ST_C { if v == 0 { gsync(); vflush(); Jmp(t); } }
+                else if s == ST_F { gsync(); vflush(); Bcc(v ^ 1, t); }
+                else { gsync(); vflush(); Cbz(v, t); vfree(v); }
+            }
+            pc = pc + 5;
+        }
+        else if op == 0x22 {
+            t = pc + 5 + sgn32(CODE0+pc+1);
+            if VD == 0 { gsync(); Ldr_Post(X9, X19, 8); Cbnz(X9, t); }
+            else {
+                s = VStag[VD-1]; v = VSval[VD-1]; VD = VD - 1;
+                if s == ST_C { if v != 0 { gsync(); vflush(); Jmp(t); } }
+                else if s == ST_F { gsync(); vflush(); Bcc(v, t); }
+                else { gsync(); vflush(); Cbnz(v, t); vfree(v); }
+            }
+            pc = pc + 5;
+        }
+        else if op == 0x23 {
+            t = pc + 5 + sgn32(CODE0+pc+1);
+            gsync(); vflush();
+            Mov_Label(X9, pc + 5); Str_Pre(X9, XSP, -16);     // pc_метка — прямой pc
+            Jmp(t); pc = pc + 5;
+        }
+        else if op == 0x24 { gsync(); vflush(); Ldr_Post(X9, XSP, 16); Br(X9); pc = pc + 1; }
+        else if op == 0x28 {
+            sa = top1();
+            if sa == ST_A && im_has(GMAP, VSval[VD-1]) != 0 { gsync1(VSval[VD-1]); }
+            else if sa != ST_H && sa != ST_Q { gsync(); }
+            vpop(); Ldrb_Off(VPR, VPR, 0); vpush(ST_R, VPR); pc = pc + 1;
+        }
+        else if op == 0x29 {
+            sa = top1();
+            if sa == ST_A && im_has(GMAP, VSval[VD-1]) != 0 {
+                off = VSval[VD-1]; VD = VD - 1;
+                if im_get(GCLEAN, off, 0) == 0 {
+                    Mov_Label(X13, NL(L_gdata)); AddI64(X13, off);
+                    Ldr_Off(im_get(GMAP, off, 0), X13, 0);
+                    im_put(GCLEAN, off, 1); im_put(GDIRTY, off, 0);
+                }
+                if im_get(GHOLD, off, 0) != 0 { vpush(ST_Q, im_get(GMAP, off, 0)); }
+                else { vpush(ST_P, im_get(GMAP, off, 0)); }
+            }
+            else if sa == ST_A && im_get(GHOLD, VSval[VD-1], 0) != 0 {
+                vpop(); Ldr_Off(VPR, VPR, 0); vpush(ST_H, VPR);
+            }
+            else {
+                if sa != ST_H && sa != ST_Q { gsync(); }
+                vpop(); Ldr_Off(VPR, VPR, 0); vpush(ST_R, VPR);
+            }
+            pc = pc + 1;
+        }
+        else if op == 0x2A {
+            sb = top1();
+            if sb == ST_A && im_has(GMAP, VSval[VD-1]) != 0 {
+                off = VSval[VD-1];
+                if im_get(GDIRTY, off, 0) != 0 {
+                    Mov_Label(X13, NL(L_gdata)); AddI64(X13, off);
+                    Str_Off(im_get(GMAP, off, 0), X13, 0); im_put(GDIRTY, off, 0);
+                }
+                im_put(GCLEAN, off, 0);
+                vpop(); ra = VPR; vpop(); rv = VPR;
+                Strb_Off(rv, ra, 0); vfree(rv); vfree(ra);
+            }
+            else {
+                if sb != ST_H && sb != ST_Q { } else { }
+                vpop(); ra = VPR; vpop(); rv = VPR;
+                Strb_Off(rv, ra, 0); vfree(rv); vfree(ra);
+                if sb != ST_H && sb != ST_Q { gsync(); }
+            }
+            pc = pc + 1;
+        }
+        else if op == 0x2B {
+            sb = top1();
+            if sb == ST_A && im_has(GMAP, VSval[VD-1]) != 0 {
+                off = VSval[VD-1]; VD = VD - 1;
+                if VD > 0 { sa = VStag[VD-1]; } else { sa = -1; }
+                vpop(); rv = VPR;
+                if rv != im_get(GMAP, off, 0) { Mov_Reg(im_get(GMAP, off, 0), rv); }
+                im_put(GDIRTY, off, 1);
+                if sa == ST_H || sa == ST_Q { im_put(GHOLD, off, 1); } else { im_put(GHOLD, off, 0); }
+                vfree(rv);
+            }
+            else {
+                vpop(); ra = VPR; vpop(); rv = VPR;
+                Str_Off(rv, ra, 0); vfree(rv); vfree(ra);
+                if sb != ST_H && sb != ST_Q { gsync(); }
+            }
+            pc = pc + 1;
+        }
+        else if op == 0x2C {
+            sa = top1();
+            if sa == ST_A && im_has(GMAP, VSval[VD-1]) != 0 { gsync1(VSval[VD-1]); }
+            else if sa != ST_H && sa != ST_Q { gsync(); }
+            vpop(); Ldrw_Off(VPR, VPR, 0); vpush(ST_R, VPR); pc = pc + 1;
+        }
+        else if op == 0x2D {
+            sb = top1();
+            if sb == ST_A && im_has(GMAP, VSval[VD-1]) != 0 {
+                off = VSval[VD-1];
+                if im_get(GDIRTY, off, 0) != 0 {
+                    Mov_Label(X13, NL(L_gdata)); AddI64(X13, off);
+                    Str_Off(im_get(GMAP, off, 0), X13, 0); im_put(GDIRTY, off, 0);
+                }
+                im_put(GCLEAN, off, 0);
+                vpop(); ra = VPR; vpop(); rv = VPR;
+                Strw_Off(rv, ra, 0); vfree(rv); vfree(ra);
+            }
+            else {
+                vpop(); ra = VPR; vpop(); rv = VPR;
+                Strw_Off(rv, ra, 0); vfree(rv); vfree(ra);
+                if sb != ST_H && sb != ST_Q { gsync(); }
+            }
+            pc = pc + 1;
+        }
+        else if op == 0x2E {
+            sa = top1();
+            if sa == ST_A && im_has(GMAP, VSval[VD-1]) != 0 { gsync1(VSval[VD-1]); }
+            else if sa != ST_H && sa != ST_Q { gsync(); }
+            vpop(); Ldrh_Off(VPR, VPR, 0); vpush(ST_R, VPR); pc = pc + 1;
+        }
+        else if op == 0x2F {
+            sb = top1();
+            if sb == ST_A && im_has(GMAP, VSval[VD-1]) != 0 {
+                off = VSval[VD-1];
+                if im_get(GDIRTY, off, 0) != 0 {
+                    Mov_Label(X13, NL(L_gdata)); AddI64(X13, off);
+                    Str_Off(im_get(GMAP, off, 0), X13, 0); im_put(GDIRTY, off, 0);
+                }
+                im_put(GCLEAN, off, 0);
+                vpop(); ra = VPR; vpop(); rv = VPR;
+                Strh_Off(rv, ra, 0); vfree(rv); vfree(ra);
+            }
+            else {
+                vpop(); ra = VPR; vpop(); rv = VPR;
+                Strh_Off(rv, ra, 0); vfree(rv); vfree(ra);
+                if sb != ST_H && sb != ST_Q { gsync(); }
+            }
+            pc = pc + 1;
+        }
+        else if op == 0x30 {
+            n = ldb(BIN + CODE0 + pc + 1); gsync(); vflush(); Bl(NL(sysname(n)));
+            if n == 3 { vpop(); vpush(ST_H, VPR); }
+            pc = pc + 2;
+        }
+        else if op == 0x31 {
+            sa = top2(); sb = top1();
+            if sa == ST_C && sb == ST_C { VD = VD - 2; vpush(ST_C, VSval[VD] << (VSval[VD+1] & 63)); }
+            else if sb == ST_C {
+                vv = VSval[VD-1]; VD = VD - 1; vpop(); Lsl_Imm(VPR, VPR, vv & 63); vpush(ST_R, VPR);
+            }
+            else { vbin2(7); }
+            vres(sa, sb); pc = pc + 1;
+        }
+        else if op == 0x32 {
+            sa = top2(); sb = top1();
+            if sa == ST_C && sb == ST_C { VD = VD - 2; vpush(ST_C, (VSval[VD] >> (VSval[VD+1] & 63)) & -1); }
+            else if sb == ST_C {
+                vv = VSval[VD-1]; VD = VD - 1; vpop(); Lsr_Imm(VPR, VPR, vv & 63); vpush(ST_R, VPR);
+            }
+            else { vbin2(8); }
+            vres(sa, sb); pc = pc + 1;
+        }
+        else if op == 0x33 {
+            vflush(); imm = sgn32(CODE0+pc+1); CURF = pc;
+            Str_Pre(X22, XSP, -16);
+            i = 0;
+            while i < fp_cnt(pc) { Str_Pre(fp_reg(pc, i), XSP, -16); i = i + 1; }
+            Mov_Reg(X22, X19);
+            AddI64(X19, 0 - imm);
+            // загрузка промоутнутых локалов из кадра (порядок = bash-итерация PLOC)
+            i = 0; while i < PNORD {
+                if PORD[i] / 4294967296 == pc {
+                    Mov_Imm64(X11, loff(PORD[i]));
+                    Ldr_RegOff(im_get(PLOC, PORD[i], 0), X22, X11);
+                }
+                i = i + 1;
+            }
+            pc = pc + 5;
+        }
+        else if op == 0x34 {
+            imm = sgn32(CODE0+pc+1);
+            if V3 != 0 && CURF >= 0 && im_has(PLOC, lkey(CURF, imm)) != 0 {
+                vpush(ST_P, im_get(PLOC, lkey(CURF, imm), 0));
+            } else {
+                valloc(); if RVR < 0 { RVR = X13; }
+                Mov_Imm64(X11, imm); Ldr_RegOff(RVR, X22, X11);
+                vpush(ST_R, RVR);
+            }
+            pc = pc + 5;
+        }
+        else if op == 0x35 {
+            imm = sgn32(CODE0+pc+1);
+            if V3 != 0 && CURF >= 0 && im_has(PLOC, lkey(CURF, imm)) != 0 {
+                vpop();
+                if VPR != im_get(PLOC, lkey(CURF, imm), 0) { Mov_Reg(im_get(PLOC, lkey(CURF, imm), 0), VPR); }
+                vfree(VPR);
+            } else {
+                vpop(); Mov_Imm64(X11, imm); Str_RegOff(VPR, X22, X11);
+                vfree(VPR);
+            }
+            pc = pc + 5;
+        }
+        else if op == 0x36 {
+            gsync(); vflush(); imm = sgn32(CODE0+pc+1);
+            i = 0;
+            while i < PNORD {
+                if PORD[i] / 4294967296 == CURF {
+                    Mov_Imm64(X11, loff(PORD[i]));
+                    Str_RegOff(im_get(PLOC, PORD[i], 0), X22, X11);
+                }
+                i = i + 1;
+            }
+            Mov_Imm64(X11, imm); Add_Reg(X19, X22, X11);
+            i = fp_cnt(CURF) - 1;
+            while i >= 0 { Ldr_Post(fp_reg(CURF, i), XSP, 16); i = i - 1; }
+            // Keep the lexical function id for alternate return blocks.
+            Ldr_Post(X22, XSP, 16); pc = pc + 5;
+        }
+        else if op == 0x37 { imm = sgn32(CODE0+pc+1); vpush(ST_L, imm); pc = pc + 5; }
+        else if op == 0x38 { v = bin32(CODE0+pc+1); vpush(ST_C, v); pc = pc + 5; }
+        else if op >= 0x40 && op <= 0x4A { Movz64(X0, 10, 0); Jmp(NL(L_api_exit)); pc = pc + 1; }
+        else if op >= 0x50 && op <= 0x53 {
+            vflush();
+            Ldr_Post(X10, X19, 8); Ldr_Off(X9, X19, 0);
+            Fmov_X2D(0, X9); Fmov_X2D(1, X10);
+            if op == 0x50 { FaddD(0, 0, 1); } else if op == 0x51 { FsubD(0, 0, 1); }
+            else if op == 0x52 { FmulD(0, 0, 1); } else { FdivD(0, 0, 1); }
+            Fmov_D2X(X9, 0);
+            Str_Off(X9, X19, 0); pc = pc + 1;
+        }
+        else if op >= 0x54 && op <= 0x59 {
+            vflush();
+            Ldr_Post(X10, X19, 8); Ldr_Off(X9, X19, 0);
+            Fmov_X2D(0, X9); Fmov_X2D(1, X10);
+            Fcmp(0, 1);
+            if op == 0x54 { Cset(X9, CC_EQ); }
+            else if op == 0x55 { Cset(X9, CC_NE); }
+            else if op == 0x56 { Cset(X9, CC_MI); }
+            else if op == 0x57 { Cset(X9, CC_MI); Cset(X10, CC_EQ); Orr_Reg(X9, X9, X10); }
+            else if op == 0x58 { Cset(X9, CC_GT); }
+            else { Cset(X9, CC_GE); }
+            Str_Off(X9, X19, 0); pc = pc + 1;
+        }
+        else if op == 0x5A {
+            vflush();
+            Ldr_Off(X9, X19, 0); Scvtf(0, X9); Fmov_D2X(X9, 0);
+            Str_Off(X9, X19, 0); pc = pc + 1;
+        }
+        else if op == 0x5B {
+            vflush();
+            Ldr_Off(X9, X19, 0); Fmov_X2D(0, X9); Fcvtzs(X9, 0);
+            Str_Off(X9, X19, 0); pc = pc + 1;
+        }
+        else {
+            prn("nla64so: unknown op @pc="); pint(pc); prn("\n");
+            Movz64(X0, 4, 0); Jmp(NL(L_api_exit)); pc = pc + 1;
+        }
+    }
+    vflush(); Lpc(CSZ); Movz64(X0, 0, 0); Jmp(NL(L_api_exit));
+    return 0;
+}
+
+// ---------- data-секция + bss ----------
+int imp_index(byte* s) { return imp_id(s); }
+int emit_data(byte* texbin, int texsz) {
+    int i;
+    Lbl(L_got); i = 0; while i < NIMP { Lbl(L_GOT0 + i); u64(0); i = i + 1; }
+
+    Lbl(L_gdata);
+    if DSZ > 0 { i = 0; while i < DSZ { u8(ldb(BIN + DATA0 + i)); i = i + 1; } }
+
+    Lbl(L_g_heapp); u64(0);
+    Lbl(L_gsz); u64(0);
+    Lbl(L_g_activity); u64(0);
+    Lbl(L_g_tid); u64(0);
+    Lbl(L_g_window); u64(0);
+    Lbl(L_g_iq); u64(0);
+    Lbl(L_g_looper); u64(0);
+    Lbl(L_g_iq_attached); u64(0);
+    Lbl(L_ev_slot); u64(0);
+    Lbl(L_nr_state); u64(0); u64(0); u64(0); u64(0); u64(0); // buf, max, n, type, x
+    Lbl(L_wbuf); u64(0); u64(0); u64(0); u64(0); u64(0); u64(0); u64(0); u64(0);
+    Lbl(L_wsa_addr); i = 0; while i < 16 { u8(0); i = i + 1; }
+    Lbl(L_wsa_opt); i = 0; while i < 16 { u8(0); i = i + 1; }
+    Lbl(L_tspec); i = 0; while i < 16 { u8(0); i = i + 1; }
+    Lbl(L_nx_status); i = 0; while i < 8 { u8(0); i = i + 1; }
+    Lbl(L_nx_argv); i = 0; while i < 32 { u8(0); i = i + 1; }
+    Lbl(L_nx_sh); EmStr("/bin/sh");
+    Lbl(L_nx_c); EmStr("-c");
+    Lbl(L_g_abirsp); u64(0);
+    Lbl(L_g_dbg); u64(0);
+    Lbl(L_g_dbg2); u64(0);
+    Lbl(L_g_dbg3); u64(0);
+    Lbl(L_dbg_nowin); EmStr("/data/data/com.nlang.app/files/nowin.bin");
+    Lbl(L_dbg_events); EmStr("/data/data/com.nlang.app/files/events.bin");
+    Lbl(L_dbg_evbuf); i = 0; while i < 8 { u8(0); i = i + 1; }
+    Lbl(L_g_frames); u64(0); u64(0);
+    Lbl(L_dbg_fb); EmStr("/data/data/com.nlang.app/files/fb.bin");
+
+    // ============ GLES2 данные ============
+    Lbl(L_g_eglok); u64(0);
+    Lbl(L_g_m1); u64(0);
+    Lbl(L_g_m2); u64(0);
+    Lbl(L_g_m3); u64(0);
+    Lbl(L_g_m4); u64(0);
+    Lbl(L_g_dpy); u64(0);
+    Lbl(L_g_cfg); u64(0);
+    Lbl(L_g_surf); u64(0);
+    Lbl(L_g_ctx); u64(0);
+    Lbl(L_g_ncfg); u64(0);
+    Lbl(L_g_prog); u64(0);
+    Lbl(L_g_shv); u64(0);
+    Lbl(L_g_shf); u64(0);
+    Lbl(L_g_locp); u64(0);
+    Lbl(L_g_loct); u64(0);
+    Lbl(L_g_locs); u64(0);
+    Lbl(L_g_tex0); u64(0);
+    Lbl(L_g_qptr); u64(0);
+    Lbl(L_g_qn); u64(0);
+    Lbl(L_sh_pptr); u64(0);
+    Lbl(L_g_texp); i = 0; while i < 16 { u64(0); i = i + 1; }
+    Lbl(L_g_texwh); i = 0; while i < 16 { u64(0); i = i + 1; }
+    Lbl(L_g_texh); i = 0; while i < 16 { u64(0); i = i + 1; }
+    Lbl(L_vpos); i = 0; while i < 32 { u8(0); i = i + 1; }
+    Lbl(L_vpos2); i = 0; while i < 32 { u8(0); i = i + 1; }
+    Lbl(L_vuv); i = 0; while i < 32 { u8(0); i = i + 1; }
+    Lbl(L_vsh); i = 0; while i < 16 { u8(0); i = i + 1; }
+    Lbl(L_vsh2); i = 0; while i < 16 { u8(0); i = i + 1; }
+    // egl атрибуты: RGBA8 + ES2 + WINDOW + NONE
+    Lbl(L_egl_at);
+    u32(0x3024); u32(8); u32(0x3023); u32(8); u32(0x3022); u32(8);
+    u32(0x3021); u32(8); u32(0x3040); u32(4); u32(0x3033); u32(4); u32(0x3038);
+    Lbl(L_ctx_at); u32(0x3098); u32(2); u32(0x3038);
+    // шейдеры: pos/uv/shade как normalized int-атрибуты
+    Lbl(L_vs_src); EmStr("attribute vec2 a_p;attribute vec2 a_t;attribute float a_s;varying vec2 v_t;varying float v_s;void main(){v_t=a_t;v_s=a_s;gl_Position=vec4(a_p,0.0,1.0);}");
+    Lbl(L_fs_src); EmStr("precision mediump float;varying vec2 v_t;varying float v_s;uniform sampler2D u_tx;void main(){gl_FragColor=texture2D(u_tx,v_t)*v_s;}");
+    Lbl(L_nm_ap); EmStr("a_p");
+    Lbl(L_nm_at); EmStr("a_t");
+    Lbl(L_nm_as); EmStr("a_s");
+    Lbl(L_nm_utx); EmStr("u_tx");
+    // встроенный набор текстур (sys20): [NTEX][w,h,off]*N + пиксели
+    Lbl(L_texblob);
+    if texbin != 0 {
+        i = 0; while i < texsz { u8(ldb(texbin + i)); i = i + 1; }
+    } else {
+        u64(0);                                              // NTEX=0
+    }
+    Lbl(L_dbg_frames); EmStr("/data/data/com.nlang.app/files/frames.bin");
+    Lbl(L_dbg_path); EmStr("/data/data/com.nlang.app/files/wbuf.bin");
+    Lbl(L_dbg_win); EmStr("/data/data/com.nlang.app/files/win.bin");
+    while (CN & 3) != 0 { u8(0); }
+    Lbl(L_itobuf); i = 0; while i < 32 { u8(0); i = i + 1; }
+    Lbl(L_itobuf_end);
+    while (CN & 15) != 0 { u8(0); }                          // bss на 16-границе
+    return 0;
+}
+
+// ---------- резолв фиксапов ----------
+int resolve_code(int text_vaddr) {
+    int i; int t; int p; int n; int k; int a; int h; int w; int rel; int i2;
+    i = 0;
+    while i < NFX {
+        p = fixpos[i]; n = fixtgt[i]; k = fixkind[i];
+        // именованная метка?
+        if n >= 1099511627776 {
+            t = lblpos[n - 1099511627776];
+            if t < 0 {                                      // unset: CN + bss
+                if k == 4 || k == 5 || k == 6 || k == 7 || k == 8 {
+                    t = CN + bssoff[n - 1099511627776];
+                } else { t = 0; }
+            }
+        } else { t = pcpos[n]; }
+        if k == 1 {                                         // b26
+            rel = (t - p) / 4;
+            w = getw(p) & 0xFC000000;
+            putw(p, w | (rel & 0x3FFFFFF));
+        }
+        else if k == 2 || k == 3 {                          // c19 | cbz19
+            rel = (t - p) / 4;
+            w = getw(p) & 0xFF00001F;
+            putw(p, w | ((rel & 0x7FFFF) << 5));
+        }
+        else if k == 4 {                                    // abs64
+            putb64(p, text_vaddr + t);
+        }
+        else if k == 5 {                                    // mov64
+            a = text_vaddr + t;
+            i2 = 0;
+            while i2 < 4 {
+                h = (a >> (16*i2)) & 0xFFFF;
+                w = getw(p + 4*i2) & 0xFFE0001F;
+                putw(p + 4*i2, w | (h << 5));
+                i2 = i2 + 1;
+            }
+        }
+        else {                                              // adrp/addlo12/ldrlo12
+            a = text_vaddr + t;
+            if k == 6 {
+                rel = ((a & 0 - 4096) - ((text_vaddr + p) & 0 - 4096)) >> 12;
+                w = getw(p) & 0x9F00001F;
+                putw(p, w | ((rel & 3) << 29) | (((rel >> 2) & 0x7FFFF) << 5));
+            }
+            else if k == 8 {
+                putw(p, getw(p) | (((a & 4095) / 8) << 10));
+            }
+            else {
+                putw(p, getw(p) | ((a & 4095) << 10));
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+int hexval(int c) {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    return -1;
+}
+int gsz;
+
+// таблица импортов (порядок = dynsym/GOT порядок!)
+int init_imports() {
+    int i;
+    IMP_NAMES = alloc(64 * 8);
+    i = 0;
+    *(IMP_NAMES + i*8) = "ANativeWindow_setBuffersGeometry"; i=i+1;
+    *(IMP_NAMES + i*8) = "ANativeWindow_lock"; i=i+1;
+    *(IMP_NAMES + i*8) = "ANativeWindow_unlockAndPost"; i=i+1;
+    *(IMP_NAMES + i*8) = "AInputQueue_hasEvents"; i=i+1;
+    *(IMP_NAMES + i*8) = "AInputQueue_getEvent"; i=i+1;
+    *(IMP_NAMES + i*8) = "AInputQueue_finishEvent"; i=i+1;
+    *(IMP_NAMES + i*8) = "AInputQueue_attachLooper"; i=i+1;
+    *(IMP_NAMES + i*8) = "AInputQueue_detachLooper"; i=i+1;
+    *(IMP_NAMES + i*8) = "ALooper_prepare"; i=i+1;
+    *(IMP_NAMES + i*8) = "ALooper_pollOnce"; i=i+1;
+    *(IMP_NAMES + i*8) = "AInputEvent_getType"; i=i+1;
+    *(IMP_NAMES + i*8) = "AMotionEvent_getAction"; i=i+1;
+    *(IMP_NAMES + i*8) = "AMotionEvent_getX"; i=i+1;
+    *(IMP_NAMES + i*8) = "AMotionEvent_getY"; i=i+1;
+    *(IMP_NAMES + i*8) = "pthread_create"; i=i+1;
+    *(IMP_NAMES + i*8) = "eglGetDisplay"; i=i+1;
+    *(IMP_NAMES + i*8) = "eglInitialize"; i=i+1;
+    *(IMP_NAMES + i*8) = "eglChooseConfig"; i=i+1;
+    *(IMP_NAMES + i*8) = "eglCreateWindowSurface"; i=i+1;
+    *(IMP_NAMES + i*8) = "eglCreateContext"; i=i+1;
+    *(IMP_NAMES + i*8) = "eglMakeCurrent"; i=i+1;
+    *(IMP_NAMES + i*8) = "eglSwapBuffers"; i=i+1;
+    *(IMP_NAMES + i*8) = "glViewport"; i=i+1;
+    *(IMP_NAMES + i*8) = "glEnable"; i=i+1;
+    *(IMP_NAMES + i*8) = "glBlendFunc"; i=i+1;
+    *(IMP_NAMES + i*8) = "glCreateShader"; i=i+1;
+    *(IMP_NAMES + i*8) = "glShaderSource"; i=i+1;
+    *(IMP_NAMES + i*8) = "glCompileShader"; i=i+1;
+    *(IMP_NAMES + i*8) = "glCreateProgram"; i=i+1;
+    *(IMP_NAMES + i*8) = "glAttachShader"; i=i+1;
+    *(IMP_NAMES + i*8) = "glLinkProgram"; i=i+1;
+    *(IMP_NAMES + i*8) = "glUseProgram"; i=i+1;
+    *(IMP_NAMES + i*8) = "glGetAttribLocation"; i=i+1;
+    *(IMP_NAMES + i*8) = "glGetUniformLocation"; i=i+1;
+    *(IMP_NAMES + i*8) = "glUniform1i"; i=i+1;
+    *(IMP_NAMES + i*8) = "glEnableVertexAttribArray"; i=i+1;
+    *(IMP_NAMES + i*8) = "glVertexAttribPointer"; i=i+1;
+    *(IMP_NAMES + i*8) = "glDrawArrays"; i=i+1;
+    *(IMP_NAMES + i*8) = "glGenTextures"; i=i+1;
+    *(IMP_NAMES + i*8) = "glBindTexture"; i=i+1;
+    *(IMP_NAMES + i*8) = "glTexImage2D"; i=i+1;
+    *(IMP_NAMES + i*8) = "glTexSubImage2D"; i=i+1;
+    *(IMP_NAMES + i*8) = "glTexParameteri"; i=i+1;
+    NIMP = i;
+    return 0;
+}
+
+int atoi_(byte* s) { int v; v = 0; while ldb(s) >= 48 && ldb(s) <= 57 { v = v*10 + ldb(s) - 48; s = s + 1; } return v; }
+
+type App {
+    public static int main() {
+        int av; int argc; byte* inpath; byte* outpath;
+        int fptr; int fsz; int i; int j; int v; int hi; int lo; int skip; int bi;
+        int BASE; int NPH; int HDRSZ; int TVA;
+        int CODE_END; int DATA_PAD_END; int CODE_N;
+        int filesz; int DATA_OFF; int memsz2; int SHSTR_OFF; int SHENT_OFF;
+        byte* texbin; int texsz;
+        byte* out; byte* e; byte* cmd; byte* p; byte* s;
+        int SHNB;
+        av = sys(16); argc = *(av);
+        if argc < 3 { prn("usage: nla64so in.nb out.so [FBW FBH]\n"); exit(1); }
+        inpath = *(av + 16); outpath = *(av + 24);
+        FBW = 360; FBH = 820;
+        if argc > 4 { FBW = atoi_(*(av + 32)); FBH = atoi_(*(av + 40)); }
+        V3 = 1; PCDUMP = 0;
+
+        init_imports();
+
+        // ---- читаем .nb и декодируем hex ----
+        fptr = fread(inpath); fsz = gsz;
+        if fptr == 0 { prn("nla64so: cannot open input\n"); exit(1); }
+        BIN = alloc(fsz / 2 + 16);
+        i = 0; j = 0; skip = 0; bi = 0;
+        while i < fsz {
+            v = ldb(fptr + i);
+            if skip != 0 {
+                if v == 10 { skip = 0; }
+            } else if v == 59 || v == 35 {
+                skip = 1;
+            } else if v == 32 || v == 10 || v == 13 || v == 9 {
+            } else {
+                hi = hexval(v);
+                if hi >= 0 {
+                    i = i + 1;
+                    while i < fsz {
+                        v = ldb(fptr + i);
+                        if v == 32 || v == 10 || v == 13 || v == 9 { i = i + 1; }
+                        else { break; }
+                    }
+                    lo = hexval(ldb(fptr + i));
+                    if lo < 0 { prn("nla64so: bad hex\n"); exit(1); }
+                    stb(BIN+bi, hi * 16 + lo); bi = bi + 1;
+                } else { prn("nla64so: bad char\n"); pint(v); exit(1); }
+            }
+            i = i + 1;
+        }
+        if ldb(BIN) != 0x4E || ldb(BIN+1) != 0x42 { prn("nla64so: not .nb\n"); exit(1); }
+        CSZ = bin32(4); DSZ = bin32(8);
+        CODE0 = 12; DATA0 = 12 + CSZ;
+
+        // tex.bin (если есть)
+        texbin = fread("tex.bin"); texsz = gsz;
+
+        // ---- буферы ----
+        BASE = 0; NPH = 4; HDRSZ = 64 + NPH * 56; TVA = BASE + HDRSZ;
+        C = alloc(8388608);
+        pcpos = alloc(CSZ * 8 + 64);
+        lblpos = alloc(NLBL * 8);
+        bssoff = alloc(NLBL * 8);
+        fixpos = alloc(8 * 200000); fixkind = alloc(8 * 200000); fixtgt = alloc(8 * 200000);
+        JT = alloc(CSZ + 64);
+        GMAP = im_new(256); GCLEAN = im_new(256); GDIRTY = im_new(256); GHOLD = im_new(256);
+        LOCUSE = im_new(65536); LOCADDR = im_new(65536); GUSE = im_new(65536);
+        PLOC = im_new(65536); FPROMO = im_new(65536);
+        i = 0; while i < NLBL { lblpos[i] = -1; bssoff[i] = 0; i = i + 1; }
+        i = 0; while i < CSZ + 64 { stb(JT + i, 0); i = i + 1; }
+        i = 0; while i < 8 { RFREE[i] = 1; i = i + 1; }
+        NFX = 0; CN = 0; BSS_TOTAL = 0; VD = 0; CURF = -1;
+
+        // ============ dynmeta ============
+        emit_dynmeta(); prn("dynmeta end="); pint(CN); prn("\n");
+
+        // ============ entry + callbacks + api ============
+        emit_entry(); prn("entry end="); pint(CN); prn("\n");
+        emit_api_head(); prn("api_head end="); pint(CN); prn("\n");
+        emit_api_print(); prn("api_print end="); pint(CN); prn("\n");
+        emit_egl_init(); prn("egl_init end="); pint(CN); prn("\n");
+        emit_gl_texparam(); prn("texparam end="); pint(CN); prn("\n");
+        emit_tex_upload(); prn("tex_up end="); pint(CN); prn("\n");
+        emit_gl_present(); prn("present end="); pint(CN); prn("\n");
+        emit_api_tail(); prn("api_tail end="); pint(CN); prn("\n");
+
+        // ============ трансляция ============
+        analyze(); prn("analyze done\n");
+        promote(); prn("promote done\n");
+        translate(); prn("translate end="); pint(CN); prn("\n");
+
+        // ============ PLT-заглушки ============
+        i = 0; while i < NIMP { Lbl(L_PLT0 + i); PLT(i); i = i + 1; }
+
+        // ============ паддинг + данные + bss ============
+        CODE_END = CN;
+        DATA_PAD_END = (HDRSZ + CODE_END + 4095) / 4096 * 4096 - HDRSZ;
+        while CN < DATA_PAD_END { u8(0); }
+        emit_data(texbin, texsz);
+        Bss_Label(L_vstack, 0x100000);
+        Bss_Label(L_thrstack, 0x80000);
+        Bss_Label(L_heap, 352321536);
+
+        // ============ резолв + патч dynmeta ============
+        resolve_code(TVA);
+        CODE_N = CN;
+
+        // dynsym: st_value экспорта
+        putb64(SYMPVAL, TVA + lblpos[L_onCreate]);
+        // rela.plt: r_offset = got slot vaddr
+        i = 0; while i < NIMP {
+            putb64(RELAPOS + i*24, TVA + lblpos[L_GOT0 + i]);
+            i = i + 1;
+        }
+        // dynamic entries
+        putb64(DYNPOS + 0*16, 1);  putb64(DYNPOS + 0*16 + 8, STRPOS[DS_LIBAND]);
+        putb64(DYNPOS + 1*16, 1);  putb64(DYNPOS + 1*16 + 8, STRPOS[DS_LIBC]);
+        putb64(DYNPOS + 2*16, 4);  putb64(DYNPOS + 2*16 + 8, TVA + lblpos[L_dthash]);
+        putb64(DYNPOS + 3*16, 5);  putb64(DYNPOS + 3*16 + 8, TVA + lblpos[L_dynstr]);
+        putb64(DYNPOS + 4*16, 6);  putb64(DYNPOS + 4*16 + 8, TVA + lblpos[L_dynsym]);
+        putb64(DYNPOS + 5*16, 23); putb64(DYNPOS + 5*16 + 8, TVA + lblpos[L_relaplt]);
+        putb64(DYNPOS + 6*16, 2);  putb64(DYNPOS + 6*16 + 8, NIMP * 24);
+        putb64(DYNPOS + 7*16, 20); putb64(DYNPOS + 7*16 + 8, 7);
+        putb64(DYNPOS + 8*16, 10); putb64(DYNPOS + 8*16 + 8, NSTRB);
+        putb64(DYNPOS + 9*16, 11); putb64(DYNPOS + 9*16 + 8, 24);
+        putb64(DYNPOS + 10*16, 1); putb64(DYNPOS + 10*16 + 8, STRPOS[DS_LIBEGL]);
+        putb64(DYNPOS + 11*16, 1); putb64(DYNPOS + 11*16 + 8, STRPOS[DS_LIBGLES]);
+        putb64(DYNPOS + 12*16, 0); putb64(DYNPOS + 12*16 + 8, 0);
+
+        // ============ ELF64 ET_DYN ============
+        filesz = HDRSZ + CODE_N;
+        DATA_OFF = HDRSZ + DATA_PAD_END;
+        memsz2 = filesz - DATA_OFF + BSS_TOTAL;
+        SHSTR_OFF = filesz;
+        SHNB = 69;                                           // len shstrtab
+        SHENT_OFF = (SHSTR_OFF + SHNB + 7) / 8 * 8;
+
+        out = alloc(SHENT_OFF + 10 * 64 + 64);
+        j = 0;
+        // ehdr
+        stb(out+j, 0x7F); stb(out+j+1, 0x45); stb(out+j+2, 0x4C); stb(out+j+3, 0x46);
+        stb(out+j+4, 2); stb(out+j+5, 1); stb(out+j+6, 1); stb(out+j+7, 0);
+        i = 8; while i < 16 { stb(out+j+i, 0); i = i + 1; }
+        e16(out, j+16, 3); e16(out, j+18, 0xB7); e32(out, j+20, 1);
+        e64(out, j+24, TVA + lblpos[L_onCreate]);            // e_entry
+        e64(out, j+32, 64);                                  // e_phoff
+        e64(out, j+40, SHENT_OFF);                           // e_shoff
+        e32(out, j+48, 0);
+        e16(out, j+52, 64); e16(out, j+54, 56); e16(out, j+56, NPH);
+        e16(out, j+58, 64); e16(out, j+60, 10); e16(out, j+62, 1);
+        j = j + 64;
+        // PT_LOAD RX: [0 .. DATA_OFF)
+        e32(out, j+0, 1); e32(out, j+4, 5);
+        e64(out, j+8, 0); e64(out, j+16, BASE); e64(out, j+24, BASE);
+        e64(out, j+32, DATA_OFF); e64(out, j+40, DATA_OFF); e64(out, j+48, 0x1000);
+        j = j + 56;
+        // PT_LOAD RW: [DATA_OFF .. filesz) + bss
+        e32(out, j+0, 1); e32(out, j+4, 6);
+        e64(out, j+8, DATA_OFF); e64(out, j+16, BASE + DATA_OFF); e64(out, j+24, BASE + DATA_OFF);
+        e64(out, j+32, filesz - DATA_OFF); e64(out, j+40, memsz2); e64(out, j+48, 0x1000);
+        j = j + 56;
+        // PT_DYNAMIC
+        e32(out, j+0, 2); e32(out, j+4, 4);
+        e64(out, j+8, HDRSZ); e64(out, j+16, BASE + HDRSZ); e64(out, j+24, BASE + HDRSZ);
+        e64(out, j+32, DYN_N * 16); e64(out, j+40, DYN_N * 16); e64(out, j+48, 8);
+        j = j + 56;
+        // PT_GNU_STACK
+        e32(out, j+0, 0x6474E551); e32(out, j+4, 6);
+        e64(out, j+8, 0); e64(out, j+16, 0); e64(out, j+24, 0);
+        e64(out, j+32, 0); e64(out, j+40, 0); e64(out, j+48, 16);
+        j = j + 56;
+        // код+данные
+        i = 0; while i < CN { stb(out+j, ldb(C+i)); j = j + 1; i = i + 1; }
+        // shstrtab: \0.shstrtab\0.text\0.dynamic\0.dynsym\0.dynstr\0.hash\0.rela.plt\0.data\0.bss\0
+        stb(out+j, 0); j = j + 1;
+        s = ".shstrtab"; while ldb(s) != 0 { stb(out+j, ldb(s)); j = j + 1; s = s + 1; } stb(out+j, 0); j = j + 1;
+        s = ".text";     while ldb(s) != 0 { stb(out+j, ldb(s)); j = j + 1; s = s + 1; } stb(out+j, 0); j = j + 1;
+        s = ".dynamic";  while ldb(s) != 0 { stb(out+j, ldb(s)); j = j + 1; s = s + 1; } stb(out+j, 0); j = j + 1;
+        s = ".dynsym";   while ldb(s) != 0 { stb(out+j, ldb(s)); j = j + 1; s = s + 1; } stb(out+j, 0); j = j + 1;
+        s = ".dynstr";   while ldb(s) != 0 { stb(out+j, ldb(s)); j = j + 1; s = s + 1; } stb(out+j, 0); j = j + 1;
+        s = ".hash";     while ldb(s) != 0 { stb(out+j, ldb(s)); j = j + 1; s = s + 1; } stb(out+j, 0); j = j + 1;
+        s = ".rela.plt"; while ldb(s) != 0 { stb(out+j, ldb(s)); j = j + 1; s = s + 1; } stb(out+j, 0); j = j + 1;
+        s = ".data";     while ldb(s) != 0 { stb(out+j, ldb(s)); j = j + 1; s = s + 1; } stb(out+j, 0); j = j + 1;
+        s = ".bss";      while ldb(s) != 0 { stb(out+j, ldb(s)); j = j + 1; s = s + 1; } stb(out+j, 0); j = j + 1;
+        while j < SHENT_OFF { stb(out+j, 0); j = j + 1; }
+        // shent: null + 9 секций
+        i = 0; while i < 64 { stb(out+j, 0); j = j + 1; i = i + 1; }
+        // .shstrtab
+        e32(out, j+0, 1); e32(out, j+4, 3); e64(out, j+8, 0); e64(out, j+16, 0);
+        e64(out, j+24, SHSTR_OFF); e64(out, j+32, SHNB);
+        e32(out, j+40, 0); e32(out, j+44, 0); e64(out, j+48, 1); e64(out, j+56, 0); j = j + 64;
+        // .text
+        e32(out, j+0, 11); e32(out, j+4, 1); e64(out, j+8, 6); e64(out, j+16, TVA + lblpos[L_dynsec]);
+        e64(out, j+24, HDRSZ); e64(out, j+32, DATA_PAD_END);
+        e32(out, j+40, 0); e32(out, j+44, 0); e64(out, j+48, 16); e64(out, j+56, 0); j = j + 64;
+        // .dynamic
+        e32(out, j+0, 16); e32(out, j+4, 6); e64(out, j+8, 3); e64(out, j+16, BASE + HDRSZ);
+        e64(out, j+24, HDRSZ); e64(out, j+32, DYN_N * 16);
+        e32(out, j+40, 5); e32(out, j+44, 0); e64(out, j+48, 8); e64(out, j+56, 16); j = j + 64;
+        // .dynsym
+        e32(out, j+0, 25); e32(out, j+4, 11); e64(out, j+8, 2); e64(out, j+16, BASE + HDRSZ + SYMPOS);
+        e64(out, j+24, HDRSZ + SYMPOS); e64(out, j+32, (NIMP + 2) * 24);
+        e32(out, j+40, 5); e32(out, j+44, 1); e64(out, j+48, 8); e64(out, j+56, 24); j = j + 64;
+        // .dynstr
+        e32(out, j+0, 33); e32(out, j+4, 3); e64(out, j+8, 2); e64(out, j+16, BASE + HDRSZ + lblpos[L_dynstr]);
+        e64(out, j+24, HDRSZ + lblpos[L_dynstr]); e64(out, j+32, NSTRB);
+        e32(out, j+40, 0); e32(out, j+44, 0); e64(out, j+48, 1); e64(out, j+56, 0); j = j + 64;
+        // .hash
+        e32(out, j+0, 41); e32(out, j+4, 5); e64(out, j+8, 2); e64(out, j+16, BASE + HDRSZ + lblpos[L_dthash]);
+        e64(out, j+24, HDRSZ + lblpos[L_dthash]); e64(out, j+32, (4 + 1 + NIMP + 2) * 4);
+        e32(out, j+40, 4); e32(out, j+44, 0); e64(out, j+48, 8); e64(out, j+56, 4); j = j + 64;
+        // .rela.plt
+        e32(out, j+0, 47); e32(out, j+4, 4); e64(out, j+8, 2); e64(out, j+16, BASE + HDRSZ + RELAPOS);
+        e64(out, j+24, HDRSZ + RELAPOS); e64(out, j+32, NIMP * 24);
+        e32(out, j+40, 4); e32(out, j+44, 0); e64(out, j+48, 8); e64(out, j+56, 24); j = j + 64;
+        // .data
+        e32(out, j+0, 57); e32(out, j+4, 1); e64(out, j+8, 3); e64(out, j+16, BASE + DATA_OFF);
+        e64(out, j+24, DATA_OFF); e64(out, j+32, filesz - DATA_OFF);
+        e32(out, j+40, 0); e32(out, j+44, 0); e64(out, j+48, 8); e64(out, j+56, 0); j = j + 64;
+        // .bss
+        e32(out, j+0, 63); e32(out, j+4, 8); e64(out, j+8, 3); e64(out, j+16, BASE + filesz);
+        e64(out, j+24, filesz); e64(out, j+32, BSS_TOTAL);
+        e32(out, j+40, 0); e32(out, j+44, 0); e64(out, j+48, 8); e64(out, j+56, 0); j = j + 64;
+
+        fwrite(outpath, out, j);
+        cmd = alloc(1024); p = cmd;
+        s = "chmod +x ";
+        while ldb(s) != 0 { stb(p, ldb(s)); p = p + 1; s = s + 1; }
+        s = outpath;
+        while ldb(s) != 0 { stb(p, ldb(s)); p = p + 1; s = s + 1; }
+        stb(p, 0);
+        sys(10, cmd);
+        prn("nla64so: code="); pint(CODE_END); prn(" data@"); pint(DATA_OFF);
+        prn(" bss="); pint(BSS_TOTAL); prn("\n");
+        return 0;
+    }
+}

@@ -1,0 +1,159 @@
+// smap.npp — хэш-таблица string→int: открытая адресация, линейный
+// пробинг, tombstones. Ключи — asciiz-указатели (содержимое строки,
+// не адрес). cap — степень двойки.
+// API — java.util.Map-стиль, ключи как у Map<String,V>.
+//
+//   let m = new StrMap()
+//   m.put("key", 1)  m.get("key")  m.getOrDefault("key", d)
+//   m.containsKey("key")  m.remove("key")  m.size()  m.keys() -> List
+
+import list
+
+type StrMap =
+    int cap
+    int len
+    int keys      // указатели на asciiz
+    int vals
+    int used      // 0=свободно 1=занято 2=удалено
+
+    let StrMap _ =
+        cap = 16
+        len = 0
+        keys = alloc(cap * 8)
+        vals = alloc(cap * 8)
+        used = alloc(cap)
+
+    let size _ =
+        len
+
+    let isEmpty _ =
+        len == 0
+
+    // java.lang.String.hashCode: h = h*31 + c
+    let hash _ s =
+        let h = 0
+        let i = 0
+        while ldb(s + i) != 0
+            h = h * 31 + ldb(s + i)
+            i = i + 1
+        return h
+
+    // строковое равенство двух asciiz
+    let seq _ a b =
+        let i = 0
+        while 1
+            let ca = ldb(a + i)
+            let cb = ldb(b + i)
+            if ca != cb
+                return 0
+            if ca == 0
+                return 1
+            i = i + 1
+
+    // slot для s: совпавший, первый tombstone/free, или 0-1 при полном столе
+    let probe _ s =
+        let sl = this.hash(s) & (cap - 1)
+        let free1 = 0 - 1
+        let n = 0
+        while n < cap
+            let u = ldb(used + sl)
+            if u == 0
+                if free1 < 0
+                    free1 = sl
+                return free1
+            if u == 1
+                if this.seq(*(keys + sl * 8), s)
+                    return sl
+            else
+                if free1 < 0
+                    free1 = sl
+            sl = (sl + 1) & (cap - 1)
+            n = n + 1
+        if free1 < 0
+            return 0 - 1
+        return free1
+
+    let containsKey _ s =
+        let sl = this.probe(s)
+        if sl >= 0
+            if ldb(used + sl) == 1
+                return 1
+        return 0
+
+    let get _ s =
+        let sl = this.probe(s)
+        if sl >= 0
+            if ldb(used + sl) == 1
+                return *(vals + sl * 8)
+        return 0
+
+    let getOrDefault _ s d =
+        let sl = this.probe(s)
+        if sl >= 0
+            if ldb(used + sl) == 1
+                return *(vals + sl * 8)
+        return d
+
+    let rawset _ s v =
+        let sl = this.probe(s)
+        stb(used + sl, 1)
+        *(keys + sl * 8) = s
+        *(vals + sl * 8) = v
+        len = len + 1
+
+    let grow2 _ =
+        let oc = cap
+        let ok = keys
+        let ov = vals
+        let ou = used
+        cap = cap * 2
+        keys = alloc(cap * 8)
+        vals = alloc(cap * 8)
+        used = alloc(cap)
+        len = 0
+        let i = 0
+        while i < oc
+            if ldb(ou + i) == 1
+                this.rawset(*(ok + i * 8), *(ov + i * 8))
+            i = i + 1
+
+    let put _ s v =
+        let sl = this.probe(s)
+        if sl < 0
+            this.grow2()
+            sl = this.probe(s)
+        else
+            if len + 1 > cap - cap / 4
+                this.grow2()
+                sl = this.probe(s)
+        if ldb(used + sl) != 1
+            stb(used + sl, 1)
+            *(keys + sl * 8) = s
+            len = len + 1
+        *(vals + sl * 8) = v
+
+    let remove _ s =
+        let sl = this.probe(s)
+        if sl >= 0
+            if ldb(used + sl) == 1
+                stb(used + sl, 2)
+                len = len - 1
+                return 1
+        return 0
+
+    let clear _ =
+        len = 0
+        let i = 0
+        while i < cap
+            stb(used + i, 0)
+            i = i + 1
+
+    // keys() -> List: все живые ключи (asciiz-указатели, порядок слотов)
+    let keys _ -> List =
+        let r = new List()
+        let i = 0
+        while i < cap
+            if ldb(used + i) == 1
+                r.add(*(keys + i * 8))
+            i = i + 1
+        return r

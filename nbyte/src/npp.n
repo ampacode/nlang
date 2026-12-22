@@ -1,0 +1,2473 @@
+// npp.n — компилятор n++ → .nbt (v0)
+// in.npp → outx.nbt → asm → .nb → nbyte
+// Структура: Lexer → Ast → Parser → Emit → Npp.main
+int gsz;
+var PRELUDE;
+// Формат/конвенции .nbt — как у nvmc (enter/leave/ldf/stf, sys-таблица).
+
+
+// Str — сравнение строки с диапазоном буфера
+type Str {
+    public static int seq(int b, int o, int l, string s) { var i; i = 0;
+        int si; si = s;
+        while i < l { if ldb(b+o+i) != ldb(si+i) { return 0; } i = i+1; }
+        if ldb(si+l) != 0 { return 0; }
+        return 1;
+    }
+}
+
+// ==================== Imp ====================
+// import-loader: `import name;` | `from name import ...`
+// name → name.npp | name/__main.npp | name/__main.n | name.n
+// тела модулей конкатенируются в Imp.buf ДО текста in.npp;
+// Imp.rgs помечает (base,path) каждого диапазона — нужен srcloc
+
+type Imp {
+    public static int buf;
+    public static int n;
+    public static int names;
+    public static int nn;
+    public static int rgs;        // диапазоны файлов в buf: [base, pathptr] * nr
+    public static int nr;
+
+    public static void init() { Imp.buf = alloc(32000000);
+        Imp.names = alloc(400000); Imp.rgs = alloc(800000);
+        Imp.n = 0; Imp.nn = 0; Imp.nr = 0; }
+    static int loaded(int b, int o, int l) { var i; i = 0;
+        while i < Imp.nn { var q; q = Imp.names + i*24;
+            if *(q+16) == l { var ok; ok = 1; var j; j = 0;
+                while j < l { if ldb(*(q)+j) != ldb(b+o+j) { ok = 0; break; } j = j+1; }
+                if ok { return 1; } }
+            i = i+1; }
+        return 0;
+    }
+    static void mark(int b, int o, int l) { var q; var p; var i;
+        p = alloc(l+1); i = 0; while i < l { stb(p+i, ldb(b+o+i)); i = i+1; }
+        stb(p+l, 0);
+        q = Imp.names + Imp.nn*24; *(q) = p; *(q+8) = 0; *(q+16) = l;
+        Imp.nn = Imp.nn+1; }
+    static int tryfile(int b, int o, int l, int suf, int sufl, int pathbuf) {
+        var i; var j; i = 0;
+        while i < l { stb(pathbuf+i, ldb(b+o+i)); i = i+1; }
+        j = 0; while j < sufl { stb(pathbuf+i+j, ldb(suf+j)); j = j+1; }
+        stb(pathbuf+i+j, 0);
+        var f; f = fread(pathbuf);
+        if f { return f; }
+        return 0;
+    }
+    public static int load(int b, int o, int l) {
+        var pb; pb = alloc(512);
+        var f; f = Imp.tryfile(b,o,l, ".npp",4, pb); if f == 0 {
+            f = Imp.tryfile(b,o,l, "/__main.npp",11, pb); if f == 0 {
+                f = Imp.tryfile(b,o,l, "/__main.n",10, pb); if f == 0 {
+                    f = Imp.tryfile(b,o,l, ".n",2, pb); } } }
+        if f == 0 { return 0; }
+        var sz; sz = gsz;
+        // deps-first: сканируем файл на импорты ДО добавления его текста —
+        // тогда type-имена зависимостей объявлены до использования.
+        Imp.scan(f, 0, sz);
+        var i; i = 0;
+        while i < sz { stb(Imp.buf+Imp.n+i, ldb(f+i)); i = i+1; }
+        var base; base = Imp.n;
+        var rg; rg = Imp.rgs + Imp.nr*16; *(rg) = base; *(rg+8) = pb; Imp.nr = Imp.nr+1;
+        Imp.n = Imp.n + sz;
+        stb(Imp.buf+Imp.n, 10); Imp.n = Imp.n + 1;
+        return sz;
+    }
+    public static void scan(int b, int s, int e) {
+        var i; var p; var le; var wo; var wl; var got;
+        i = s;
+        // UTF-8 BOM в начале файла: не импорт, не токен — пропускаем,
+        // иначе line-1 `import` теряется.
+        if i+2 < e {
+            if ldb(b+i)==239 && ldb(b+i+1)==187 && ldb(b+i+2)==191 { i = i+3; }
+        }
+        while i < e {
+            le = i;
+            while le < e { if ldb(b+le) == 10 { break; } le = le+1; }
+            p = i;
+            while p < le { var c; c = ldb(b+p); if c == 32 { p = p+1; continue; } if c == 9 { p = p+1; continue; } break; }
+            got = 0;
+            if Str.seq(b, p, 6, "import") { p = p+6; got = 1; }
+            else { if Str.seq(b, p, 4, "from") { p = p+4; got = 2; } }
+            if got {
+                while p < le { var c2; c2 = ldb(b+p); if c2 == 32 { p = p+1; continue; } if c2 == 9 { p = p+1; continue; } break; }
+                wo = p; wl = 0;
+                while p < le { var c3; c3 = ldb(b+p); if c3 == 59 { break; } if c3 == 32 { break; } if c3 == 9 { break; } p = p+1; wl = wl+1; }
+                if wl { if Imp.loaded(b,wo,wl) == 0 { Imp.mark(b,wo,wl); Imp.load(b,wo,wl); } }
+            }
+            i = le+1;
+        }
+    }
+}
+
+// ==================== Lexer ====================
+// Токены [type,off,len]*3 в Lexer.toks.
+// type: 1=id 2=num 3=str 4=kw 6=eof; иначе char | c1<<8|c2 (двухсимв.)
+
+type Lexer {
+    public static int src;
+    public static int sl;
+    public static int pos;
+    public static int line;
+    public static int toks;
+    public static int ntok;
+
+    public static void init(int s, int n) {
+        Lexer.src = s; Lexer.sl = n; Lexer.pos = 0; Lexer.line = 1;
+        if Lexer.toks == 0 { Lexer.toks = alloc(32000000); }
+        Lexer.ntok = 0;
+    }
+    static int ch() { return ldb(Lexer.src + Lexer.pos); }
+    static int ch2() { return ldb(Lexer.src + Lexer.pos + 1); }
+    static int cesc(int c) { if c == 110 { return 10; } if c == 116 { return 9; }
+        if c == 114 { return 13; } if c == 48 { return 0; }
+        if c == 92 { return 92; } if c == 39 { return 39; }
+        if c == 34 { return 34; } return c; }
+    static int isd(int c) { if c >= '0' { if c < '9'+1 { return 1; } } return 0; }
+    static int isa(int c) { if c >= 'a' { if c < 'z'+1 { return 1; } }
+        if c >= 'A' { if c < 'Z'+1 { return 1; } } if c == '_' { return 1; } return 0; }
+    static int isan(int c) { if Lexer.isd(c) { return 1; } return Lexer.isa(c); }
+    static int isx(int c) { if Lexer.isd(c) { return 1; }
+        if c >= 'a' { if c < 'f'+1 { return 1; } }
+        if c >= 'A' { if c < 'F'+1 { return 1; } } return 0; }
+
+    public static void put(int t, int o, int l) {
+        var q; q = Lexer.toks + Lexer.ntok*24;
+        *(q) = t; *(q+8) = o; *(q+16) = l;
+        Lexer.ntok = Lexer.ntok + 1;
+    }
+
+    static int kws_(int o, int l) {
+        if Str.seq(Lexer.src,o,l,"fn") { return 1; } if Str.seq(Lexer.src,o,l,"if") { return 1; }
+        if Str.seq(Lexer.src,o,l,"else") { return 1; } if Str.seq(Lexer.src,o,l,"while") { return 1; }
+        if Str.seq(Lexer.src,o,l,"for") { return 1; } if Str.seq(Lexer.src,o,l,"do") { return 1; }
+        if Str.seq(Lexer.src,o,l,"return") { return 1; } if Str.seq(Lexer.src,o,l,"ret") { return 1; }
+        if Str.seq(Lexer.src,o,l,"break") { return 1; } if Str.seq(Lexer.src,o,l,"continue") { return 1; }
+        if Str.seq(Lexer.src,o,l,"switch") { return 1; } if Str.seq(Lexer.src,o,l,"case") { return 1; }
+        if Str.seq(Lexer.src,o,l,"default") { return 1; } if Str.seq(Lexer.src,o,l,"type") { return 1; }
+        if Str.seq(Lexer.src,o,l,"class") { return 1; } if Str.seq(Lexer.src,o,l,"new") { return 1; }
+        if Str.seq(Lexer.src,o,l,"const") { return 1; } if Str.seq(Lexer.src,o,l,"var") { return 1; }
+        if Str.seq(Lexer.src,o,l,"public") { return 1; } if Str.seq(Lexer.src,o,l,"private") { return 1; }
+        if Str.seq(Lexer.src,o,l,"protected") { return 1; } if Str.seq(Lexer.src,o,l,"static") { return 1; }
+        if Str.seq(Lexer.src,o,l,"import") { return 1; } if Str.seq(Lexer.src,o,l,"from") { return 1; }
+        if Str.seq(Lexer.src,o,l,"enum") { return 1; } if Str.seq(Lexer.src,o,l,"auto") { return 1; }
+        if Str.seq(Lexer.src,o,l,"true") { return 1; } if Str.seq(Lexer.src,o,l,"false") { return 1; }
+        if Str.seq(Lexer.src,o,l,"nil") { return 1; } if Str.seq(Lexer.src,o,l,"and") { return 1; }
+        if Str.seq(Lexer.src,o,l,"or") { return 1; } if Str.seq(Lexer.src,o,l,"not") { return 1; }
+        if Str.seq(Lexer.src,o,l,"in") { return 1; } if Str.seq(Lexer.src,o,l,"using") { return 1; }
+        if Str.seq(Lexer.src,o,l,"int") { return 1; } if Str.seq(Lexer.src,o,l,"string") { return 1; }
+        if Str.seq(Lexer.src,o,l,"byte") { return 1; } if Str.seq(Lexer.src,o,l,"void") { return 1; }
+        if Str.seq(Lexer.src,o,l,"bool") { return 1; } if Str.seq(Lexer.src,o,l,"i64") { return 1; }
+        if Str.seq(Lexer.src,o,l,"i32") { return 1; } if Str.seq(Lexer.src,o,l,"char") { return 1; }
+        if Str.seq(Lexer.src,o,l,"float") { return 1; } if Str.seq(Lexer.src,o,l,"f64") { return 1; }
+        if Str.seq(Lexer.src,o,l,"double") { return 1; }
+        if Str.seq(Lexer.src,o,l,"this") { return 1; }
+        if Str.seq(Lexer.src,o,l,"let") { return 1; } if Str.seq(Lexer.src,o,l,"elif") { return 1; }
+        if Str.seq(Lexer.src,o,l,"struct") { return 1; }
+        return 0;
+    }
+
+    public static int next() {
+        var c; var c2; var o; var t;
+        while Lexer.pos < Lexer.sl {
+            c = Lexer.ch();
+            if c == 32 { Lexer.pos = Lexer.pos + 1; continue; }
+            if c == 9 { Lexer.pos = Lexer.pos + 1; continue; }
+            if c == 13 { Lexer.pos = Lexer.pos + 1; continue; }
+            if c == 10 { Lexer.pos = Lexer.pos + 1; Lexer.line = Lexer.line + 1; continue; }
+            // UTF-8 BOM байты (EF BB BF) — тихий скип: файлы с BOM
+            // ломали line-1 import и могли дать мусорный токен.
+            if c >= 128 { Lexer.pos = Lexer.pos + 1; continue; }
+            if c == 35 {
+                while Lexer.pos < Lexer.sl { if Lexer.ch() == 10 { break; } Lexer.pos = Lexer.pos + 1; }
+                continue;
+            }
+            if c == 47 {
+                if Lexer.ch2() == 47 { Lexer.pos = Lexer.pos + 2;
+                    while Lexer.pos < Lexer.sl { if Lexer.ch() == 10 { break; } Lexer.pos = Lexer.pos + 1; }
+                    continue;
+                }
+                if Lexer.ch2() == 42 { Lexer.pos = Lexer.pos + 2;
+                    while Lexer.pos < Lexer.sl {
+                        if Lexer.ch() == 42 { if Lexer.ch2() == 47 { Lexer.pos = Lexer.pos + 2; break; } }
+                        if Lexer.ch() == 10 { Lexer.line = Lexer.line + 1; }
+                        Lexer.pos = Lexer.pos + 1;
+                    }
+                    continue;
+                }
+            }
+            break;
+        }
+        if Lexer.pos >= Lexer.sl { Lexer.put(6, Lexer.sl, 0); return 6; }
+        c = Lexer.ch(); o = Lexer.pos;
+        if Lexer.isd(c) {
+            if c == 48 { if Lexer.ch2() == 120 { Lexer.pos = Lexer.pos + 2;
+                while Lexer.pos < Lexer.sl { if Lexer.isx(Lexer.ch()) == 0 { break; } Lexer.pos = Lexer.pos + 1; }
+                Lexer.put(2, o, Lexer.pos-o); return 2; } }
+            while Lexer.pos < Lexer.sl { if Lexer.isd(Lexer.ch()) == 0 { break; } Lexer.pos = Lexer.pos + 1; }
+            if Lexer.pos + 1 < Lexer.sl { if Lexer.ch() == 46 { if Lexer.isd(Lexer.ch2()) {
+                Lexer.pos = Lexer.pos + 1;
+                while Lexer.pos < Lexer.sl { if Lexer.isd(Lexer.ch()) == 0 { break; } Lexer.pos = Lexer.pos + 1; }
+                Lexer.put(8, o, Lexer.pos-o); return 8; } } }
+            Lexer.put(2, o, Lexer.pos-o); return 2;
+        }
+        if Lexer.isa(c) {
+            Lexer.pos = Lexer.pos + 1;
+            while Lexer.pos < Lexer.sl { if Lexer.isan(Lexer.ch()) == 0 { break; } Lexer.pos = Lexer.pos + 1; }
+            t = 1; if Lexer.kws_(o, Lexer.pos-o) { t = 4; }
+            Lexer.put(t, o, Lexer.pos-o); return t;
+        }
+        if c == 34 { Lexer.pos = Lexer.pos + 1; o = Lexer.pos;
+            while Lexer.pos < Lexer.sl {
+                if Lexer.ch() == 92 { Lexer.pos = Lexer.pos + 2; continue; }
+                if Lexer.ch() == 34 { break; }
+                Lexer.pos = Lexer.pos + 1;
+            }
+            Lexer.put(3, o, Lexer.pos-o); Lexer.pos = Lexer.pos + 1; return 3;
+        }
+        if c == 39 { Lexer.pos = Lexer.pos + 1; o = Lexer.pos;
+            while Lexer.pos < Lexer.sl {
+                if Lexer.ch() == 92 { Lexer.pos = Lexer.pos + 2; continue; }
+                if Lexer.ch() == 39 { break; }
+                Lexer.pos = Lexer.pos + 1;
+            }
+            var cl; cl = Lexer.pos-o;
+            if cl == 1 { Lexer.put(5, o, ldb(Lexer.src+o)); }
+            else { if cl == 2 { if ldb(Lexer.src+o) == 92 {
+                    Lexer.put(5, o, Lexer.cesc(ldb(Lexer.src+o+1))); }
+                else { Lexer.put(5, o, ldb(Lexer.src+o)*256 + ldb(Lexer.src+o+1)); } }
+            else { Lexer.put(3, o, cl); } }
+            Lexer.pos = Lexer.pos + 1; return 3;
+        }
+        c2 = Lexer.ch2();
+        if Lexer.pos + 1 < Lexer.sl {
+            t = c*256 + c2;
+            if c == 61 { if c2 == 61 { Lexer.pos = Lexer.pos + 2; Lexer.put(t,o,2); return t; } }
+            if c == 33 { if c2 == 61 { Lexer.pos = Lexer.pos + 2; Lexer.put(t,o,2); return t; } }
+            if c == 60 { if c2 == 61 { Lexer.pos = Lexer.pos + 2; Lexer.put(t,o,2); return t; }
+                         if c2 == 60 { Lexer.pos = Lexer.pos + 2; Lexer.put(t,o,2); return t; } }
+            if c == 62 { if c2 == 61 { Lexer.pos = Lexer.pos + 2; Lexer.put(t,o,2); return t; }
+                         if c2 == 62 { Lexer.pos = Lexer.pos + 2; Lexer.put(t,o,2); return t; } }
+            if c == 45 { if c2 == 62 { Lexer.pos = Lexer.pos + 2; Lexer.put(t,o,2); return t; }
+                         if c2 == 45 { Lexer.pos = Lexer.pos + 2; Lexer.put(t,o,2); return t; }
+                         if c2 == 61 { Lexer.pos = Lexer.pos + 2; Lexer.put(t,o,2); return t; } }
+            if c == 43 { if c2 == 43 { Lexer.pos = Lexer.pos + 2; Lexer.put(t,o,2); return t; }
+                         if c2 == 61 { Lexer.pos = Lexer.pos + 2; Lexer.put(t,o,2); return t; } }
+            if c == 42 { if c2 == 61 { Lexer.pos = Lexer.pos + 2; Lexer.put(t,o,2); return t; } }
+            if c == 47 { if c2 == 61 { Lexer.pos = Lexer.pos + 2; Lexer.put(t,o,2); return t; } }
+            if c == 37 { if c2 == 61 { Lexer.pos = Lexer.pos + 2; Lexer.put(t,o,2); return t; } }
+            if c == 38 { if c2 == 38 { Lexer.pos = Lexer.pos + 2; Lexer.put(t,o,2); return t; }
+                         if c2 == 61 { Lexer.pos = Lexer.pos + 2; Lexer.put(t,o,2); return t; } }
+            if c == 124 { if c2 == 124 { Lexer.pos = Lexer.pos + 2; Lexer.put(t,o,2); return t; }
+                          if c2 == 62 { Lexer.pos = Lexer.pos + 2; Lexer.put(t,o,2); return t; }
+                          if c2 == 61 { Lexer.pos = Lexer.pos + 2; Lexer.put(t,o,2); return t; } }
+            if c == 94 { if c2 == 61 { Lexer.pos = Lexer.pos + 2; Lexer.put(t,o,2); return t; } }
+            if c == 58 { if c2 == 58 { Lexer.pos = Lexer.pos + 2; Lexer.put(t,o,2); return t; } }
+            if c == 46 { if c2 == 46 { Lexer.pos = Lexer.pos + 2; Lexer.put(t,o,2); return t; } }
+        }
+        Lexer.pos = Lexer.pos + 1;
+        Lexer.put(c, o, 1);
+        return c;
+    }
+    public static void all() { while 1 { if Lexer.next() == 6 { break; } } }
+
+    // ==================== offside-постпроход ====================
+    // Псевдо-токены: 9=NL 10=INDENT 11=DEDENT. Столбец = off - lineStart.
+    // Внутри ()/[]/{} переносы подавляются.
+    public static int toks2; public static int ntok2;
+    static int istk;
+    public static int linestart(int off) {
+        var s; s = off;
+        while s > 0 { if ldb(Lexer.src+s-1) == 10 { break; } s = s-1; }
+        return s;
+    }
+    public static int lineof(int off) {
+        var i; var n; i = 0; n = 1;
+        while i < off { if ldb(Lexer.src+i) == 10 { n = n+1; } i = i+1; }
+        return n;
+    }
+    static void put2(int t, int o, int l) {
+        var q; q = Lexer.toks2 + Lexer.ntok2*24;
+        *(q) = t; *(q+8) = o; *(q+16) = l;
+        Lexer.ntok2 = Lexer.ntok2 + 1;
+    }
+    public static void indent() {
+        Lexer.toks2 = alloc(32000000); Lexer.ntok2 = 0;
+        Lexer.istk = alloc(2048);
+        var sp; sp = 1; *(Lexer.istk) = 0;
+        var depth; depth = 0; var prev; prev = 1;
+        var i; i = 0;
+        while i < Lexer.ntok {
+            var q; q = Lexer.toks + i*24;
+            var ty; ty = *(q); var off; off = *(q+8); var ln; ln = *(q+16);
+            var line; line = Lexer.lineof(off);
+            if ty == 6 { break; }
+            if depth == 0 { if line > prev {
+                Lexer.put2(9, off, 0);
+                var col; col = off - Lexer.linestart(off);
+                var top; top = *(Lexer.istk + (sp-1)*8);
+                if col > top { *(Lexer.istk+sp*8) = col; sp = sp+1;
+                    Lexer.put2(10, off, 0); }
+                else { while col < top { sp = sp-1;
+                        Lexer.put2(11, off, 0);
+                        top = *(Lexer.istk + (sp-1)*8); } }
+                prev = line; } }
+            if ty == '(' { depth = depth+1; }
+            if ty == '[' { depth = depth+1; }
+            if ty == '{' { depth = depth+1; }
+            if ty == ')' { depth = depth-1; }
+            if ty == ']' { depth = depth-1; }
+            if ty == '}' { depth = depth-1; }
+            Lexer.put2(ty, off, ln);
+            i = i+1;
+        }
+        while sp > 1 { sp = sp-1; Lexer.put2(11, Lexer.sl, 0); }
+        Lexer.put2(6, Lexer.sl, 0);
+        Lexer.toks = Lexer.toks2; Lexer.ntok = Lexer.ntok2;
+    }
+}
+
+// Str — строковые примитивы (без состояния)
+
+
+// ==================== Ast ====================
+// узлы [kind,a,b,c] по 4 qword
+// виды: Emit.num(1,v) STR(2,sid) NAME(3,off,len) BIN(4,op,l,r) Parser.un(5,op,x)
+//   Parser.assign(6,tgt,val) CALL(7,callee-node,args-seq) SEQ(8,stmt,next)
+//   IF(9,c,th,el) WHILE(10,c,body) RET(11,e) VDECL(12,off,init,len)
+//   IDX(15,o,i) BLK(16,seq) BRK(19,1/2) RET2(21,a,b)
+
+type Ast {
+    public static int buf;
+    public static int n;
+    public static void init() { Ast.buf = alloc(64000000); Ast.n = 0; }
+    public static int mk(int k, int a, int b, int c) {
+        var q; q = Ast.buf + Ast.n*32;
+        *(q) = k; *(q+8) = a; *(q+16) = b; *(q+24) = c;
+        Ast.n = Ast.n + 1;
+        return q;
+    }
+    public static int k(int n) { return *(n); }
+    public static int a(int n) { return *(n+8); }
+    public static int b(int n) { return *(n+16); }
+    public static int c(int n) { return *(n+24); }
+}
+
+// ==================== Syms ====================
+// таблицы: локалы [noff,nlen,fpoff] накопительно с окном по fn,
+// арги [noff,nlen,idx], глобалы [noff,nlen], строки [off,len]→sid
+
+// ==================== Syms ====================
+// таблицы (stride 32):
+//   loca [noff,nlen,fpoff,ty] накопительно с окном по fn
+//   argt [noff,nlen,idx,ty]
+//   gtab [noff,nlen,ty]
+//   ttab [noff,nlen,nfields]          типы
+//   ftab [oi,noff,nlen,idx,ty] 40B    поля типов
+//   stab [oi,noff,nlen,ty]            статики типов (T$f)
+//   ctab [noff,nlen,val]              константы (const/enum)
+//   sbuf [off,len]                    интерн-строки → sid
+// ty-кодировка: ty = (oi+8)<<24 | arr<<8 | ptr
+//   oi: -2 int/i32/i64/void/bool; -1 byte/char/string; >=0 индекс типа
+
+type Syms {
+    public static int loca; public static int locp; public static int locbase;
+    public static int argt; public static int argp; public static int argbase;
+    public static int gtab; public static int gop;
+    public static int ttab; public static int top_;
+    public static int ftab; public static int fop_;
+    public static int finit;
+    public static int sinit;
+    public static int stab; public static int sop_;
+    public static int ctab; public static int cop_;
+    public static int sbuf; public static int nsid;
+    public static int nargs;
+
+    public static void init() {
+        Syms.loca = alloc(800000); Syms.argt = alloc(800000);
+        Syms.gtab = alloc(800000); Syms.sbuf = alloc(400000);
+        Syms.ttab = alloc(400000); Syms.ftab = alloc(800000);
+        Syms.finit = alloc(40000); Syms.sinit = alloc(40000);
+        Syms.stab = alloc(400000); Syms.ctab = alloc(400000);
+        Syms.locp = 0; Syms.argp = 0; Syms.gop = 0; Syms.nsid = 0;
+        Syms.top_ = 0; Syms.fop_ = 0; Syms.sop_ = 0; Syms.cop_ = 0;
+        var zi; zi = 0;
+        while zi < 5000 { *(Syms.finit+zi*8) = 0; *(Syms.sinit+zi*8) = 0; zi = zi+1; }
+    }
+    static int seqo(int so, int ssl, int o, int l) {
+        if ssl != l { return 0; }
+        var i; i = 0;
+        while i < l { if ldb(Lexer.src+so+i) != ldb(Lexer.src+o+i) { return 0; } i = i+1; }
+        return 1;
+    }
+    public static int lfind(int o, int l) { var q; q = Syms.locbase;
+        while q < Syms.locp {
+            if Syms.seqo(*(Syms.loca+q*32), *(Syms.loca+q*32+8), o, l) { return q; }
+            q = q+1;
+        }
+        return 0-1;
+    }
+    public static int lget(int o, int l, int ty) { var q; q = Syms.lfind(o,l);
+        if q < 0 { q = Syms.locp; *(Syms.loca+q*32) = o; *(Syms.loca+q*32+8) = l;
+            *(Syms.loca+q*32+16) = 0-((Syms.locp-Syms.locbase+1)*8);
+            *(Syms.loca+q*32+24) = ty;
+            Syms.locp = Syms.locp+1; }
+        return q;
+    }
+    public static int afind(int o, int l) { var q; q = Syms.argbase;
+        while q < Syms.argp {
+            if Syms.seqo(*(Syms.argt+q*32), *(Syms.argt+q*32+8), o, l) { return q; }
+            q = q+1;
+        }
+        return 0-1;
+    }
+    public static int aget(int o, int l, int ty) { var q; q = Syms.argp;
+        *(Syms.argt+q*32) = o; *(Syms.argt+q*32+8) = l;
+        *(Syms.argt+q*32+16) = q - Syms.argbase;
+        *(Syms.argt+q*32+24) = ty;
+        Syms.argp = Syms.argp+1;
+        return q;
+    }
+    public static int gfind(int o, int l) { var q; q = 0;
+        while q < Syms.gop {
+            if Syms.seqo(*(Syms.gtab+q*32), *(Syms.gtab+q*32+8), o, l) { return q; }
+            q = q+1;
+        }
+        return 0-1;
+    }
+    public static int gget(int o, int l, int ty) { var q; q = Syms.gfind(o,l);
+        if q < 0 { q = Syms.gop; *(Syms.gtab+q*32) = o; *(Syms.gtab+q*32+8) = l;
+            *(Syms.gtab+q*32+16) = ty;
+            Syms.gop = Syms.gop+1; }
+        return q;
+    }
+    public static int tfind(int o, int l) { var q; q = 0;
+        while q < Syms.top_ {
+            if Syms.seqo(*(Syms.ttab+q*24), *(Syms.ttab+q*24+8), o, l) { return q; }
+            q = q+1;
+        }
+        return 0-1;
+    }
+    public static int tget(int o, int l) { var q; q = Syms.top_;
+        *(Syms.ttab+q*24) = o; *(Syms.ttab+q*24+8) = l; *(Syms.ttab+q*24+16) = 0;
+        Syms.top_ = Syms.top_+1;
+        return q;
+    }
+    public static int ffind(int oi, int o, int l) { var q; q = 0;
+        while q < Syms.fop_ {
+            if *(Syms.ftab+q*40) == oi {
+                if Syms.seqo(*(Syms.ftab+q*40+8), *(Syms.ftab+q*40+16), o, l) { return q; }
+            }
+            q = q+1;
+        }
+        return 0-1;
+    }
+    public static int fget(int oi, int o, int l, int ty) { var q; var idx; q = Syms.fop_;
+        idx = *(Syms.ttab+oi*24+16);
+        *(Syms.ftab+q*40) = oi; *(Syms.ftab+q*40+8) = o; *(Syms.ftab+q*40+16) = l;
+        *(Syms.ftab+q*40+24) = idx; *(Syms.ftab+q*40+32) = ty;
+        *(Syms.ttab+oi*24+16) = idx+1;
+        Syms.fop_ = Syms.fop_+1;
+        return q;
+    }
+    public static int sfind(int oi, int o, int l) { var q; q = 0;
+        while q < Syms.sop_ {
+            if *(Syms.stab+q*32) == oi {
+                if Syms.seqo(*(Syms.stab+q*32+8), *(Syms.stab+q*32+16), o, l) { return q; }
+            }
+            q = q+1;
+        }
+        return 0-1;
+    }
+    public static int sget(int oi, int o, int l, int ty) { var q; q = Syms.sop_;
+        *(Syms.stab+q*32) = oi; *(Syms.stab+q*32+8) = o; *(Syms.stab+q*32+16) = l;
+        *(Syms.stab+q*32+24) = ty;
+        Syms.sop_ = Syms.sop_+1;
+        return q;
+    }
+    public static int cfind(int o, int l) { var q; q = 0;
+        while q < Syms.cop_ {
+            if Syms.seqo(*(Syms.ctab+q*24), *(Syms.ctab+q*24+8), o, l) { return q; }
+            q = q+1;
+        }
+        return 0-1;
+    }
+    public static int cget(int o, int l, int v) { var q; q = Syms.cop_;
+        *(Syms.ctab+q*24) = o; *(Syms.ctab+q*24+8) = l; *(Syms.ctab+q*24+16) = v;
+        Syms.cop_ = Syms.cop_+1;
+        return q;
+    }
+    public static int sid(int o, int l) {
+        var i; var j; var same; i = 0;
+        while i < Syms.nsid {
+            var q; q = Syms.sbuf + i*16;
+            if *(q+8) == l {
+                same = 1; j = 0;
+                while j < l { if ldb(Lexer.src+*(q)+j) != ldb(Lexer.src+o+j) { same = 0; break; } j = j+1; }
+                if same { return i; }
+            }
+            i = i+1;
+        }
+        q = Syms.sbuf + Syms.nsid*16; *(q) = o; *(q+8) = l;
+        i = Syms.nsid; Syms.nsid = Syms.nsid+1;
+        return i;
+    }
+}
+
+// ==================== Emit ====================
+
+type Emit {
+    public static int buf;
+    public static int p;
+
+    public static void init() { Emit.buf = alloc(32000000); Emit.p = 0; }
+    public static void i8(int c) { stb(Emit.buf + Emit.p, c); Emit.p = Emit.p + 1; }
+    public static void s(string s) { var i; i = 0;
+        int si; si = s;
+        while 1 { var c; c = ldb(si+i); if c == 0 { break; } Emit.i8(c); i = i+1; } }
+    public static void slice(int o, int l) { var i; i = 0;
+        while i < l { Emit.i8(ldb(Lexer.src+o+i)); i = i+1; } }
+    public static void num(int v) { var b; var n; var m; var i;
+        b = alloc(24); n = 0;
+        if v == 0 { Emit.i8(48); return; }
+        if v < 0 { Emit.i8(45); v = 0-v; }
+        m = v;
+        while m { n = n+1; m = m/10; }
+        i = n;
+        while v { i = i-1; stb(b+i, 48+(v%10)); v = v/10; }
+        i = 0; while i < n { Emit.i8(ldb(b+i)); i = i+1; }
+    }
+    public static void hex(int v, int sh) { var d;
+        while sh >= 0 { d = (v>>sh)&15; if d < 10 { Emit.i8(48+d); } else { Emit.i8(87+d); } sh = sh-4; } }
+    public static void ins(string s) { var i; i = 0;
+        while i < 8 { Emit.i8(32); i = i+1; } Emit.s(s); }
+    public static void op(string s) { Emit.ins(s); Emit.i8(10); }
+    public static void pushi(int v) { Emit.ins("pushi "); Emit.hex(v,60); Emit.i8(10); }
+    public static void pushd(int o, int l) { Emit.ins("pushd "); Emit.slice(o,l); Emit.i8(10); }
+    public static void pushdz(string s) { Emit.ins("pushd "); Emit.s(s); Emit.i8(10); }
+    public static void ldf(int o) { Emit.ins("ldf "); Emit.hex(o,28); Emit.i8(10); }
+    public static void stf(int o) { Emit.ins("stf "); Emit.hex(o,28); Emit.i8(10); }
+    public static void callz(string s) { Emit.ins("call "); Emit.s(s); Emit.i8(10); }
+    public static void call(int o, int l) { Emit.ins("call "); Emit.slice(o,l); Emit.i8(10); }
+    public static void lab(int n) { Emit.i8(10); Emit.i8(76); Emit.num(n); Emit.i8(58); Emit.i8(10); }
+    public static void jmp(int n) { Emit.ins("jmp L"); Emit.num(n); Emit.i8(10); }
+    public static void jz(int n) { Emit.ins("jz L"); Emit.num(n); Emit.i8(10); }
+    public static void sys(int n) { Emit.ins("sys "); Emit.hex(n,4); Emit.i8(10); }
+    public static void enter(int n) { Emit.ins("enter "); Emit.hex(n,28); Emit.i8(10); }
+    public static void leave(int n) { Emit.ins("leave "); Emit.hex(n,28); Emit.i8(10); }
+    static void hexb(int b) { var h; h = (b>>4)&15;
+        if h < 10 { Emit.i8(48+h); } else { Emit.i8(55+h); }
+        h = b&15; if h < 10 { Emit.i8(48+h); } else { Emit.i8(55+h); } Emit.i8(32); }
+    public static int escv(int c) { if c == 110 { return 10; } if c == 116 { return 9; }
+        if c == 114 { return 13; } if c == 48 { return 0; }
+        if c == 92 { return 92; } if c == 39 { return 39; }
+        if c == 34 { return 34; } return c; }
+    public static void strs() {                       // sN: db hex.. 00
+        var i; var j; var o; var l; var c;
+        i = 0;
+        while i < Syms.nsid {
+            var q; q = Syms.sbuf + i*16; o = *(q); l = *(q+8);
+            Emit.s("s"); Emit.num(i); Emit.s(": db ");
+            j = 0;
+            while j < l {
+                c = ldb(Lexer.src+o+j);
+                if c == 92 { j = j+1; c = Emit.escv(ldb(Lexer.src+o+j)); }
+                Emit.hexb(c); j = j+1;
+            }
+            Emit.hexb(0); Emit.i8(10);
+            i = i+1;
+        }
+    }
+    public static void flush() { fwrite("outx.nbt", Emit.buf, Emit.p); }
+}
+
+// ==================== Parser ====================
+
+type Parser {
+    public static int tpos;
+    public static int nlbl;
+    public static int finf;        // 9 qword на fn
+    public static int nf;
+    public static int fntab; public static int fntp;
+    public static int mo; public static int ml; public static int ma; public static int moi_m;
+    public static int ro; public static int rty; public static int wl; public static int wx;
+    public static int curty; public static int moi; public static int mst;
+    public static int dext;
+    public static int lvobj; public static int lvidx;
+    public static int fntb; public static int fnp; public static int fnmax;
+    public static int slc;
+
+    public static int cur() { return *(Lexer.toks + Parser.tpos*24); }
+    public static int off() { return *(Lexer.toks + Parser.tpos*24 + 8); }
+    public static int len() { return *(Lexer.toks + Parser.tpos*24 + 16); }
+    public static void adv() { Parser.tpos = Parser.tpos + 1; }
+    public static int pk() { return *(Lexer.toks + (Parser.tpos+1)*24); }
+    public static void expect(int t) { if Parser.cur() != t { Parser.die("expected token"); } Parser.adv(); }
+    public static void die(string m) {
+        Parser.srcloc(Parser.off());
+        int mi; mi = m;
+        var ml; ml = 0; while ldb(mi+ml) != 0 { ml = ml + 1; }
+        prn("npp: "); sys(1, mi, ml); prn(" line "); pint(Lexer.line);
+        prn(" tok "); pint(Parser.tpos); prn(" cur "); pint(Parser.cur());
+        prn(" '"); sys(1, Lexer.src+Parser.off(), Parser.len()); prn("'\n"); exit(1); }
+    public static int isk(string s) { if Parser.cur() != 4 { return 0; }
+        return Str.seq(Lexer.src, Parser.off(), Parser.len(), s); }
+
+    // ---------- диагностика (C++-стиль) ----------
+    static int posof(int n) { var k; k = Ast.k(n);    // line*0x1000000 + off в Ast.c
+        if k == 1 || k == 2 || k == 3 || k == 5 || k == 6 || k == 7 || k == 15 || k == 22 || k == 27 || k == 29 || k == 30 {
+            return Ast.c(n); }
+        if k == 8 { return Parser.posof(Ast.a(n)); }
+        if k == 4 || k == 26 { return Parser.posof(Ast.b(n)); }
+        if k == 18 || k == 28 { return Ast.b(n); }
+        return 0; }
+    static int nodelen(int n) { var k; k = Ast.k(n);
+        if k == 3 || k == 18 || k == 28 { return Ast.b(n); }
+        if k == 30 { return 3; }
+        if k == 8 { return Parser.nodelen(Ast.a(n)); }
+        if k == 4 || k == 26 { return Parser.nodelen(Ast.b(n)); }
+        return 1; }
+    static int linestart(int o) { var j; j = o;
+        while j > 0 { if ldb(Lexer.src+j-1) == 10 { break; } j = j-1; } return j; }
+    static int linelen(int o) { var e; e = o;
+        while e < Lexer.sl { if ldb(Lexer.src+e) == 10 { break; } e = e+1; } return e-o; }
+    static void srcloc(int pos) {
+        var o; o = pos % 0x1000000; var ln; ln = pos / 0x1000000;
+        var ls; ls = Parser.linestart(o); var col; col = o - ls + 1;
+        // имя файла и строка — по таблице диапазонов Imp.rgs (модули+prelude+in.npp
+        // склеены в Lexer.src; pos-линия — в координатах склейки, не файла)
+        var bi; bi = 0-1; var ri; ri = 0;
+        while ri < Imp.nr { var q; q = Imp.rgs + ri*16; if *(q) <= o { bi = ri; } ri = ri+1; }
+        var nm; var base; nm = "in.npp"; base = 0;
+        if bi >= 0 { var q2; q2 = Imp.rgs + bi*16; base = *(q2); nm = *(q2+8); }
+        var ln2; ln2 = 1; var k; k = base;
+        while k < o { if ldb(Lexer.src+k) == 10 { ln2 = ln2+1; } k = k+1; }
+        var nl3; nl3 = 0; while ldb(nm+nl3) != 0 { nl3 = nl3+1; }
+        sys(1, nm, nl3); sys(1, ":", 1); pint(ln2); sys(1, ":", 1); pint(col); sys(1, ": ", 2); }
+    static void srcunderline(int o, int l) {
+        var ls; ls = Parser.linestart(o);
+        sys(1, "      |  ", 10); sys(1, Lexer.src+ls, Parser.linelen(ls)); sys(1, "\n", 1);
+        sys(1, "      |  ", 10); var i; i = 0;
+        while i < o-ls { sys(1, " ", 1); i = i+1; }
+        sys(1, "^", 1); i = 1;
+        while i < l { sys(1, "~", 1); i = i+1; } sys(1, "\n", 1); }
+    static void typrn(int ty) {
+        var ck; ck = (ty>>8)&0xFF; var cp; cp = (ty>>16)&0xFF;
+        var oi; oi = (ty>>24)&0xFF; var p; p = ty&0xFF;
+        if ck == 1 { sys(1, "[]<", 3); Parser.typrn(ty-0x100-cp*0x10000); sys(1, ">", 1); }
+        else { if ck == 2 { sys(1, "{}<?, ", 6); Parser.typrn(ty-0x200-cp*0x10000); sys(1, ">", 1); }
+        else { if oi >= 8 { sys(1, Lexer.src+*(Syms.ttab+(oi-8)*24), *(Syms.ttab+(oi-8)*24+8)); p = p-1; }
+            else { if oi == 7 { if p == 0 { sys(1, "char", 4); p = 0-1; }
+                    else { sys(1, "string", 6); p = p-1; } }
+                else { if oi == 8 { sys(1, "bool", 4); } else { if oi == 9 { sys(1, "byte", 4); }
+                    else { if oi == 5 { sys(1, "float", 5); }
+                    else { sys(1, "int", 3); } } } } } } }
+        while p > 0 { sys(1, "*", 1); p = p-1; }
+        if cp { sys(1, "*", 1); } }
+    static int tcompat(int aty, int pty) {   // 1=точно/числово-совместимо 2=сырая свёртка 0=несовместимо
+        if aty == pty { return 1; }
+        var ao; ao = (aty>>24)&0xFF; var po; po = (pty>>24)&0xFF;
+        if ao < 6 { return 0; } if po < 6 { return 0; }
+        if ao >= 8 { if po == 6 { return 1; } return 0; }
+        if po >= 8 { if ao == 6 { return 1; } return 0; }
+        if (aty&0xFFFF00) == (pty&0xFFFF00) { return 1; }
+        return 2; }
+    static void terr(int an, int aty, int pty) {
+
+        prn("[an="); pint(an); prn(" k="); pint(Ast.k(an)); prn(" c="); pint(Ast.c(an)); prn("]\n");
+
+        var pos; pos = Parser.posof(an); var o; o = pos % 0x1000000;
+
+        Parser.srcloc(pos);
+        sys(1, "error: cannot convert '", 23); Parser.typrn(aty);
+
+        sys(1, "' to '", 6); Parser.typrn(pty); sys(1, "' [-fpermissive]\n", 16);
+
+        Parser.srcunderline(o, Parser.nodelen(an));
+
+        exit(1); }
+    static void twarn(int an, int aty, int pty) {
+        var pos; pos = Parser.posof(an); var o; o = pos % 0x1000000;
+        Parser.srcloc(pos); sys(1, "warning: suspicious conversion '", 32); Parser.typrn(aty);
+        sys(1, "' to '", 6); Parser.typrn(pty); sys(1, "'\n", 2);
+        Parser.srcunderline(o, Parser.nodelen(an)); }
+    static void tnote(int an, int aty, int pty) {
+        var pos; pos = Parser.posof(an); var o; o = pos % 0x1000000;
+        Parser.srcloc(pos); sys(1, "note: implicitly boxing '", 25); Parser.typrn(aty);
+        sys(1, "' to '", 6); Parser.typrn(pty); sys(1, "'\n", 2);
+        Parser.srcunderline(o, Parser.nodelen(an)); }
+
+    // ---------- выражения ----------
+    public static int expr() { return Parser.lpipe(); }
+    // x |> f | x |> f(a) — пайп: x последним аргументом
+    static int lpipe() { var l; l = Parser.assign();
+        while Parser.cur() == 31806 { Parser.adv();
+            var t; t = Parser.post();
+            var nx; nx = Ast.mk(8,l,0,0);
+            if Ast.k(t) == 7 { if Ast.b(t) == 0 { *(t+16) = nx; }
+                else { var tl; tl = Ast.b(t);
+                    while Ast.c(tl) { tl = Ast.c(tl); } *(tl+24) = nx; }
+                l = t; }
+            else { l = Ast.mk(7,t,nx,0); } }
+        return l; }
+    // match e with | pat -> arm  (AST 38: scrut,arms; arm=39: pat,body)
+    static int pmatch() {
+        Parser.adv(); var sc; sc = Parser.assign();
+        if Parser.cur() == 1 { if Str.seq(Lexer.src, Parser.off(), Parser.len(), "with") { Parser.adv(); } }
+        Parser.nl(); if Parser.cur() == 10 { Parser.adv(); }
+        var arms; arms = 0; var tl2; tl2 = 0;
+        while Parser.cur() == '|' { Parser.adv();
+            var pat; pat = Parser.prim();
+            Parser.expect(11582);
+            var bd; bd = Parser.expr();
+            var a2; a2 = Ast.mk(39,pat,bd,0);
+            if tl2 { *(tl2+24) = a2; } else { arms = a2; }
+            tl2 = a2; Parser.nl(); }
+        return Ast.mk(38,sc,arms,0); }
+    // let x = e (глобал) | let f a b = INDENT-блок (fn)
+    static void plet() {
+        Parser.moi = 0-1; Parser.mst = 0;
+        var no; var nl2; no = Parser.off(); nl2 = Parser.len(); Parser.adv();
+        if Parser.cur() == '=' { Parser.adv();
+            var gq; gq = Syms.gget(no,nl2,Parser.tyint());
+            *(Syms.gtab+gq*32+24) = Parser.expr(); Parser.term(); return; }
+        Syms.argbase = Syms.argp;
+        while Parser.cur() != '=' {
+            if Parser.cur() == '(' { Parser.adv();          // (name : ty) — типизированный арг
+                var aty; aty = Parser.tyint();
+                if Parser.cur() == 1 { Syms.aget(Parser.off(), Parser.len(), aty); Parser.adv(); }
+                else { Parser.ptype_(); Syms.aget(Parser.off(), Parser.len(), Parser.curty); Parser.adv(); }
+                if Parser.cur() == ':' { Parser.adv(); Parser.ptype_();
+                    *(Syms.argt+(Syms.argp-1)*32+24) = Parser.curty; }
+                Parser.expect(')'); continue; }
+            if Parser.cur() != 1 { Parser.die("let: arg name expected"); }
+            Syms.aget(Parser.off(), Parser.len(), Parser.tyint()); Parser.adv(); }
+        Parser.adv();
+        Syms.locbase = Syms.locp;
+        var body; body = 0;
+        var rty2; rty2 = Parser.tyint();
+        Parser.nl();
+        if Parser.cur() == 10 { body = Parser.block();
+            var sq2; sq2 = Ast.a(body);           // F#: последний expr блока = результат
+            if sq2 { var last; last = sq2;
+                while Ast.c(last) { last = Ast.c(last); }
+                var ls; ls = Ast.a(last); var lk; lk = Ast.k(ls);
+                if lk != 11 { if lk != 9 { if lk != 10 { if lk != 12 { if lk != 16 { if lk != 19 {
+                    rty2 = Parser.tyof(ls);
+                    *(last+8) = Ast.mk(11, ls, 0, 0); } } } } } }
+                if lk == 11 { if Ast.a(ls) { rty2 = Parser.tyof(Ast.a(ls)); } } } }
+        else { var e3; e3 = Parser.expr();
+            rty2 = Parser.tyof(e3);
+            body = Ast.mk(16, Ast.mk(8, Ast.mk(11,e3,0,0), 0, 0), 0, 0); }
+        var fi; fi = Parser.finf + Parser.nf*88;
+        *(fi) = no; *(fi+8) = nl2; *(fi+16) = body; *(fi+24) = Syms.argp-Syms.argbase;
+        *(fi+32) = Syms.locbase; *(fi+40) = Syms.locp;
+        *(fi+48) = Syms.argbase; *(fi+56) = Syms.argp; *(fi+64) = 0; *(fi+72) = 0-1;
+        *(fi+80) = rty2;
+        Parser.nf = Parser.nf + 1;
+        var q; q = Parser.fntab + Parser.fntp*24;
+        *(q) = no; *(q+8) = nl2; *(q+16) = 0-1; Parser.fntp = Parser.fntp + 1;
+        if Str.seq(Lexer.src,no,nl2,"main") { Parser.mo = no; Parser.ml = nl2;
+            Parser.ma = Syms.argp-Syms.argbase; Parser.moi_m = 0-1; }
+    }
+    // let-метод внутри 'type X =':  let m _ args =  (INDENT-блок | expr)
+    // '_' — ресивер: не arg, а alias на this-слот (fp+nargs*8) в loca
+    static void plet_m(int oi, int st) {
+        var no; var nl2; no = Parser.off(); nl2 = Parser.len(); Parser.adv();
+        Syms.argbase = Syms.argp;
+        var uo; var ul; uo = 0-1; ul = 0;
+        var rtyann; rtyann = 0-1;
+        while Parser.cur() != '=' {
+            if Parser.cur() == 11582 { Parser.adv(); Parser.ptype_(); rtyann = Parser.curty; continue; }
+            if Parser.cur() == '(' { Parser.adv();
+                var aty; aty = Parser.tyint();
+                if Parser.cur() == 1 { Syms.aget(Parser.off(), Parser.len(), aty); Parser.adv(); }
+                else { Parser.ptype_(); Syms.aget(Parser.off(), Parser.len(), Parser.curty); Parser.adv(); }
+                if Parser.cur() == ':' { Parser.adv(); Parser.ptype_();
+                    *(Syms.argt+(Syms.argp-1)*32+24) = Parser.curty; }
+                Parser.expect(')'); continue; }
+            if Parser.cur() != 1 { Parser.die("let: arg name expected"); }
+            if Parser.len() == 1 { if ldb(Lexer.src+Parser.off()) == '_' {
+                uo = Parser.off(); ul = Parser.len(); Parser.adv(); continue; } }
+            Syms.aget(Parser.off(), Parser.len(), Parser.tyint()); Parser.adv(); }
+        Parser.adv();
+        Syms.locbase = Syms.locp;
+        if uo >= 0 { var lq; lq = Syms.locp;
+            *(Syms.loca+lq*32) = uo; *(Syms.loca+lq*32+8) = ul;
+            *(Syms.loca+lq*32+16) = (Syms.argp-Syms.argbase)*8;
+            *(Syms.loca+lq*32+24) = Parser.tyobj(oi);
+            Syms.locp = Syms.locp+1; }
+        Parser.moi = oi; Parser.mst = st;
+        var body; body = 0;
+        var rty2; rty2 = Parser.tyint(); if rtyann >= 0 { rty2 = rtyann; }
+        Parser.nl();
+        if Parser.cur() == 10 { body = Parser.block();
+            var sq2; sq2 = Ast.a(body);
+            if sq2 { var last; last = sq2;
+                while Ast.c(last) { last = Ast.c(last); }
+                var ls; ls = Ast.a(last); var lk; lk = Ast.k(ls);
+                if lk != 11 { if lk != 9 { if lk != 10 { if lk != 12 { if lk != 16 { if lk != 19 {
+                    if rtyann < 0 { rty2 = Parser.tyof(ls); }
+                    *(last+8) = Ast.mk(11, ls, 0, 0); } } } } } }
+                if lk == 11 { if Ast.a(ls) { if rtyann < 0 { rty2 = Parser.tyof(Ast.a(ls)); } } } } }
+        else { var e3; e3 = Parser.expr();
+            if rtyann < 0 { rty2 = Parser.tyof(e3); }
+            body = Ast.mk(16, Ast.mk(8, Ast.mk(11,e3,0,0), 0, 0), 0, 0); }
+        var fi; fi = Parser.finf + Parser.nf*88;
+        *(fi) = no; *(fi+8) = nl2; *(fi+16) = body; *(fi+24) = Syms.argp-Syms.argbase;
+        *(fi+32) = Syms.locbase; *(fi+40) = Syms.locp;
+        *(fi+48) = Syms.argbase; *(fi+56) = Syms.argp; *(fi+64) = st; *(fi+72) = oi;
+        *(fi+80) = rty2;
+        Parser.nf = Parser.nf + 1;
+        var q; q = Parser.fntab + Parser.fntp*24;
+        *(q) = no; *(q+8) = nl2; *(q+16) = oi; Parser.fntp = Parser.fntp + 1;
+    }
+    static int assign() { var l; var t; l = Parser.lor();
+        t = Parser.cur();
+        if t == '?' { Parser.adv(); var a1; a1 = Parser.assign(); Parser.expect(':');
+            var b1; b1 = Parser.assign(); return Ast.mk(26,l,a1,b1); }
+        if t == '=' { var eo; eo = Parser.off(); Parser.adv(); var r; r = Parser.assign(); return Ast.mk(6,l,r,Lexer.line*0x1000000+eo); }
+        if t == 11069 { Parser.adv(); return Ast.mk(6,l,Ast.mk(4,43,l,Parser.assign()),0); }
+        if t == 11581 { Parser.adv(); return Ast.mk(6,l,Ast.mk(4,45,l,Parser.assign()),0); }
+        if t == 10813 { Parser.adv(); return Ast.mk(6,l,Ast.mk(4,42,l,Parser.assign()),0); }
+        if t == 12093 { Parser.adv(); return Ast.mk(6,l,Ast.mk(4,47,l,Parser.assign()),0); }
+        if t == 9533 { Parser.adv(); return Ast.mk(6,l,Ast.mk(4,37,l,Parser.assign()),0); }
+        return l;
+    }
+    static int lor() { var l; l = Parser.land();
+        while Parser.cur() == 31868 { Parser.adv(); l = Ast.mk(4,31868,l,Parser.land()); }
+        return l;
+    }
+    static int land() { var l; l = Parser.lbor();
+        while Parser.cur() == 9766 { Parser.adv(); l = Ast.mk(4,9766,l,Parser.lbor()); }
+        return l;
+    }
+    static int lbor() { var l; l = Parser.lbxor();
+        while Parser.cur() == '|' { Parser.adv(); l = Ast.mk(4,'|',l,Parser.lbxor()); }
+        return l;
+    }
+    static int lbxor() { var l; l = Parser.lband();
+        while Parser.cur() == '^' { Parser.adv(); l = Ast.mk(4,'^',l,Parser.lband()); }
+        return l;
+    }
+    static int lband() { var l; l = Parser.leq();
+        while Parser.cur() == '&' { Parser.adv(); l = Ast.mk(4,'&',l,Parser.leq()); }
+        return l;
+    }
+    static int leq() { var l; var o; l = Parser.lrel();
+        while 1 { o = Parser.cur(); if o != 15677 { if o != 8509 { return l; } }
+            Parser.adv(); l = Ast.mk(4,o,l,Parser.lrel()); }
+        return l;
+    }
+    static int lrel() { var l; var o; l = Parser.lsh();
+        while 1 { o = Parser.cur(); if o != '<' { if o != '>' { if o != 15421 { if o != 15933 { return l; } } } }
+            Parser.adv(); l = Ast.mk(4,o,l,Parser.lsh()); }
+        return l;
+    }
+    static int lsh() { var l; var o; l = Parser.ladd();
+        while 1 { o = Parser.cur(); if o != 15420 { if o != 15934 { return l; } }
+            Parser.adv(); l = Ast.mk(4,o,l,Parser.ladd()); }
+        return l;
+    }
+    static int ladd() { var l; var o; l = Parser.lmul();
+        while 1 { o = Parser.cur(); if o != 43 { if o != 45 { return l; } }
+            Parser.adv(); l = Ast.mk(4,o,l,Parser.lmul()); }
+        return l;
+    }
+    static int lmul() { var l; var o; l = Parser.un();
+        while 1 { o = Parser.cur(); if o != 42 { if o != 47 { if o != 37 { return l; } } }
+            Parser.adv(); l = Ast.mk(4,o,l,Parser.un()); }
+        return l;
+    }
+    static int un() { var t; t = Parser.cur();
+        if t == '-' { Parser.adv(); return Ast.mk(5,'-',Parser.un(),0); }
+        if t == '!' { Parser.adv(); return Ast.mk(5,'!',Parser.un(),0); }
+        if t == '~' { Parser.adv(); return Ast.mk(5,'~',Parser.un(),0); }
+        if t == '*' { var po; po = Parser.off(); Parser.adv(); return Ast.mk(5,'*',Parser.un(),Lexer.line*0x1000000+po); }
+        if t == '&' { var po2; po2 = Parser.off(); Parser.adv(); return Ast.mk(5,'&',Parser.un(),Lexer.line*0x1000000+po2); }
+        return Parser.post();
+    }
+    static int ceval(int n) {
+        var k; k = Ast.k(n);
+        if k == 1 { return Ast.a(n); }
+        if k == 33 { return Ast.a(n); }
+        if k == 3 { var o3; o3 = Ast.a(n); var l3; l3 = Ast.b(n);
+            var qc; qc = Syms.cfind(o3,l3);
+            if qc >= 0 { return *(Syms.ctab+qc*24+16); }
+            Parser.die("undeclared const"); }
+        if k == 4 { var o4; o4 = Ast.a(n); var l4; l4 = Parser.ceval(Ast.b(n));
+            var r4; r4 = Parser.ceval(Ast.c(n));
+            if o4 == 43 { return l4+r4; } if o4 == 45 { return l4-r4; }
+            if o4 == 42 { return l4*r4; } if o4 == 47 { return l4/r4; }
+            if o4 == 37 { return l4%r4; }
+            if o4 == 15420 { return l4<<r4; } if o4 == 15934 { return l4>>r4; }
+            if o4 == '|' { return l4|r4; } if o4 == '&' { return l4&r4; }
+            if o4 == '^' { return (l4|r4) - (l4&r4); }
+            Parser.die("bad const op"); }
+        if k == 5 { var u5; u5 = Ast.a(n); var v5; v5 = Parser.ceval(Ast.b(n));
+            if u5 == 45 { return 0-v5; } if u5 == 33 { if v5 == 0 { return 1; } return 0; }
+            if u5 == 126 { return 0-1-v5; }
+            Parser.die("bad const unop"); }
+        Parser.die("bad const expr"); return 0;
+    }
+    static int argexpr() {
+        if Parser.cur() == 1 { if Parser.pk() == '=' {
+            var o; var l; o = Parser.off(); l = Parser.len(); Parser.adv(); Parser.adv();
+            return Ast.mk(28,o,l,Parser.expr()); } }
+        return Parser.expr();
+    }
+    static int post() { var n; var t; n = Parser.prim();
+        while 1 {
+            t = Parser.cur();
+            if t == '(' { var co; co = Parser.off(); Parser.adv(); var args; args = 0; var tail; tail = 0;
+                while Parser.cur() != ')' {
+                    var a; a = Parser.argexpr();
+                    var s; s = Ast.mk(8,a,0,0);
+                    if tail { *(tail+24) = s; } else { args = s; }
+                    tail = s;
+                    if Parser.cur() == ',' { Parser.adv(); } else { break; }
+                }
+                Parser.adv();
+                n = Ast.mk(7,n,args,Lexer.line*0x1000000+co); continue;
+            }
+            if t == '[' { var bo; bo = Parser.off(); Parser.adv(); var ix; ix = Parser.expr();
+                if Parser.cur() == 11822 { Parser.adv(); var ix2; ix2 = Parser.expr(); Parser.expect(']');
+                    var sl; sl = Ast.mk(8,ix,0,0); *(sl+24) = Ast.mk(8,ix2,0,0);
+                    n = Ast.mk(32,n,sl,Lexer.line*0x1000000+bo); continue; }
+                Parser.expect(']');
+                n = Ast.mk(15,n,ix,Lexer.line*0x1000000+bo); continue; }
+            if t == '.' { Parser.adv(); n = Ast.mk(18,n,Parser.off(),Parser.len()); Parser.adv(); continue; }
+            if t == 11582 { Parser.adv(); n = Ast.mk(18,n,Parser.off(),Parser.len()); Parser.adv(); continue; }
+            if t == 11051 { Parser.adv(); return Ast.mk(6,n,Ast.mk(4,43,n,Ast.mk(1,1,0,0)),0); }
+            if t == 11565 { Parser.adv(); return Ast.mk(6,n,Ast.mk(4,45,n,Ast.mk(1,1,0,0)),0); }
+            break;
+        }
+        return n;
+    }
+    static int prim() { var t; t = Parser.cur();
+        if t == 1 { if Str.seq(Lexer.src, Parser.off(), Parser.len(), "match") { return Parser.pmatch(); } }
+        if t == 2 { var v; v = Parser.nval(Parser.off(),Parser.len()); var po3; po3 = Parser.off(); Parser.adv(); return Ast.mk(1,v,0,Lexer.line*0x1000000+po3); }
+        if t == 5 { var cv; cv = Parser.len(); var po; po = Parser.off(); Parser.adv(); return Ast.mk(30,cv,0,Lexer.line*0x1000000+po); }
+        if t == 8 { var fbv; fbv = Parser.fbits(Parser.off(),Parser.len()); var po5; po5 = Parser.off(); Parser.adv(); return Ast.mk(33,fbv,0,Lexer.line*0x1000000+po5); }
+        if t == '{' { var co; co = Lexer.line*0x1000000 + Parser.off();
+            if Parser.pk() == '}' { if *(Lexer.toks+(Parser.tpos+2)*24) == '<' {
+                Parser.ptype_(); return Ast.mk(29,0,0,co); } }
+            Parser.adv();
+            var elems2; elems2 = 0; var etail2; etail2 = 0; var pc; pc = 0;
+            while Parser.cur() != '}' {
+                if Parser.cur() == 6 { Parser.die("eof in dict literal"); }
+                var kx; kx = Parser.expr(); Parser.expect(':');
+                var vx; vx = Parser.expr();
+                var p2; p2 = Ast.mk(8,kx,0,0); *(p2+24) = Ast.mk(8,vx,0,0);
+                if etail2 { *(etail2+24) = p2; } else { elems2 = p2; }
+                etail2 = *(p2+24); pc = pc+1;
+                if Parser.cur() == ',' { Parser.adv(); continue; }
+                if Parser.cur() == ';' { Parser.adv();
+                    if Parser.cur() == '}' { break; } continue; }
+                break;
+            }
+            Parser.expect('}');
+            return Ast.mk(29,pc,elems2,co);
+        }
+        if t == 3 { var s; s = Syms.sid(Parser.off(),Parser.len()); var po4; po4 = Parser.off(); Parser.adv(); return Ast.mk(2,s,0,Lexer.line*0x1000000+po4); }
+        if t == 1 { var o; var l; o = Parser.off(); l = Parser.len(); var lo2; lo2 = Lexer.line*0x1000000+o; Parser.adv(); return Ast.mk(3,o,l,lo2); }
+        if t == 4 { var okw; okw = Parser.off(); var lkw; lkw = Parser.len();
+            var kwok; kwok = 0;
+            if Syms.lfind(okw,lkw) >= 0 { kwok = 1; }
+            if Syms.afind(okw,lkw) >= 0 { kwok = 1; }
+            if kwok { var lok; lok = Lexer.line*0x1000000+okw; Parser.adv(); return Ast.mk(3,okw,lkw,lok); }
+            if Parser.isk("fn") { Parser.adv();
+                if Parser.cur() != 1 { Parser.die("fn literal: name expected"); }
+                var fno; fno = Parser.off(); var fnl; fnl = Parser.len(); Parser.adv();
+                Parser.fnlit(fno,fnl);
+                return Ast.mk(1, Syms.sid(fno,fnl), 0, Lexer.line*0x1000000+fno); } }
+        if t == '(' { Parser.adv(); var e; e = Parser.expr(); Parser.expect(')'); return e; }
+        if t == '[' { var ao; ao = Lexer.line*0x1000000 + Parser.off();
+            if Parser.pk() == ']' { if *(Lexer.toks+(Parser.tpos+2)*24) == '<' {
+                Parser.ptype_(); return Ast.mk(27,0,0,ao); } }
+            Parser.adv();
+            var elems; elems = 0; var etail; etail = 0; var ecnt; ecnt = 0;
+            while Parser.cur() != ']' {
+                var ea; ea = Parser.expr();
+                var es; es = Ast.mk(8,ea,0,0);
+                if etail { *(etail+24) = es; } else { elems = es; }
+                etail = es; ecnt = ecnt+1;
+                if Parser.cur() == ',' { Parser.adv(); continue; }
+                if Parser.cur() == ';' { Parser.adv();
+                    if Parser.cur() == ']' { break; } continue; }
+                break;
+            }
+            Parser.expect(']');
+            return Ast.mk(27,ecnt,elems,ao);
+        }
+        if t == 4 {
+            if Parser.isk("true") { Parser.adv(); return Ast.mk(1,1,0,0); }
+            if Parser.isk("false") { Parser.adv(); return Ast.mk(1,0,0,0); }
+            if Parser.isk("nil") { Parser.adv(); return Ast.mk(1,0,0,0); }
+            if Parser.isk("this") { Parser.adv(); return Ast.mk(25,0,0,0); }
+            if Parser.isk("new") { var nwo; nwo = Lexer.line*0x1000000 + Parser.off(); Parser.adv();
+                var no2; var nl3; no2 = Parser.off(); nl3 = Parser.len(); Parser.adv();
+                var nargs2; nargs2 = 0; var tail2; tail2 = 0;
+                if Parser.cur() == '(' { Parser.adv();
+                    while Parser.cur() != ')' {
+                        var a6; a6 = Parser.argexpr();
+                        var s6; s6 = Ast.mk(8,a6,0,0);
+                        if tail2 { *(tail2+24) = s6; } else { nargs2 = s6; }
+                        tail2 = s6;
+                        if Parser.cur() == ',' { Parser.adv(); } else { break; }
+                    }
+                    Parser.adv(); }
+                return Ast.mk(22,no2*0x1000000+nl3,nargs2,nwo); }
+        }
+        if t == '<' { return Parser.vc(); }
+        Parser.die("bad expr"); return 0;
+    }
+    // ---------- формат D: nlang-выражение -> диалект клиента ----------
+    // on*-атрибуты vc: значение-выражение сериализуется в байты,
+    // которые сторонний интерпретатор выполняет динамически.
+    static int dnum(int v, int d) {
+        var t; var tmp; var i; var j;
+        if v < 0 { stb(d, 45); d = d+1; v = 0-v; }
+        if v == 0 { stb(d, 48); return d+1; }
+        tmp = alloc(32); i = 0; t = v;
+        while t != 0 { stb(tmp+i, 48+t%10); t = t/10; i = i+1; }
+        j = 0;
+        while j < i { stb(d+j, ldb(tmp+i-1-j)); j = j+1; }
+        return d+i;
+    }
+    static int dcpy(int d, int s, int n) {
+        var i; i = 0; while i < n { stb(d+i, ldb(s+i)); i = i+1; } return d+n;
+    }
+    static int dser(int n, int d) {
+        var k; k = Ast.k(n);
+        if k == 1 { return Parser.dnum(Ast.a(n), d); }
+        if k == 2 { var q; q = Syms.sbuf + Ast.a(n)*16;
+            stb(d,39); d = Parser.dcpy(d+1, Lexer.src+*(q), *(q+8)); stb(d,39); return d+1; }
+        if k == 3 { return Parser.dcpy(d, Lexer.src+Ast.a(n), Ast.b(n)); }
+        if k == 4 { var o; o = Ast.a(n);
+            stb(d,40); d = Parser.dser(Ast.b(n), d+1); stb(d,32); d = d+1;
+            if o > 0xFF { stb(d, o>>8); d = d+1; }
+            stb(d, o&0xFF); stb(d+1,32); d = d+2;
+            return Parser.dser(Ast.c(n), d); }
+        if k == 5 { stb(d, Ast.a(n)&0xFF); return Parser.dser(Ast.b(n), d+1); }
+        if k == 6 { d = Parser.dser(Ast.a(n), d); stb(d,61); return Parser.dser(Ast.b(n), d+1); }
+        if k == 7 { d = Parser.dser(Ast.a(n), d); stb(d,40); d = d+1;
+            var aa; aa = Ast.b(n); var f2; f2 = 1;
+            while aa != 0 { if f2 == 0 { stb(d,44); stb(d+1,32); d = d+2; } f2 = 0;
+                d = Parser.dser(*(aa+8), d); aa = *(aa+24); }
+            stb(d,41); return d+1; }
+        if k == 15 { d = Parser.dser(Ast.a(n), d); stb(d,91);
+            d = Parser.dser(Ast.b(n), d+1); stb(d,93); return d+1; }
+        if k == 18 { d = Parser.dser(Ast.a(n), d); stb(d,46);
+            return Parser.dcpy(d+1, Lexer.src+Ast.b(n), Ast.c(n)); }
+        if k == 25 { return Parser.dcpy(d, "this", 4); }
+        if k == 26 { d = Parser.dser(Ast.a(n), d); stb(d,63);
+            d = Parser.dser(Ast.b(n), d+1); stb(d,58); return Parser.dser(Ast.c(n), d+1); }
+        Parser.die("dser: unsupported expr"); return d;
+    }
+
+    // vc-выражение: <tag [cls cls] (id) {k=v, k2=$(e)}> дети </tag>
+    // Ast: kind34 [tagpack, cfg35, kids-cons]; kind35 [cls-cons, attr-cons, idpack]
+    // kind36 attr-пара [name-idnode, valexpr]; kind37 out-ребёнок [expr]
+    static int vc() {
+        var lo; lo = Lexer.line*0x1000000 + Parser.off();
+        Parser.adv();
+        if Parser.cur() != 1 { Parser.die("vc: tag name expected"); }
+        var no; var nl; no = Parser.off(); nl = Parser.len(); Parser.adv();
+        var clist; clist = 0; var ctail; ctail = 0;
+        var attrs; attrs = 0; var atail; atail = 0;
+        var idpk; idpk = 0;
+        if Parser.cur() == '[' { Parser.adv();
+            while Parser.cur() != ']' {
+                if Parser.cur() == 6 { Parser.die("vc: unclosed ["); }
+                if Parser.cur() != 1 { Parser.die("vc: class name expected"); }
+                var cid; cid = Ast.mk(3, Parser.off(), Parser.len(),
+                    Lexer.line*0x1000000+Parser.off());
+                Parser.adv();
+                var cs; cs = Ast.mk(8, cid, 0, 0);
+                if ctail { *(ctail+24) = cs; } else { clist = cs; }
+                ctail = cs;
+            }
+            Parser.adv();
+        }
+        if Parser.cur() == '(' { Parser.adv();
+            if Parser.cur() != 1 { Parser.die("vc: id expected"); }
+            idpk = Parser.off()*0x1000000 + Parser.len(); Parser.adv();
+            Parser.expect(')');
+        }
+        if Parser.cur() == '{' { Parser.adv();
+            while Parser.cur() != '}' {
+                if Parser.cur() == 6 { Parser.die("vc: unclosed {"); }
+                if Parser.cur() == ',' { Parser.adv(); continue; }
+                if Parser.cur() != 1 { Parser.die("vc: attr name expected"); }
+                var kn; kn = Ast.mk(3, Parser.off(), Parser.len(),
+                    Lexer.line*0x1000000+Parser.off());
+                Parser.adv();
+                var ison; ison = 0;
+                if Ast.b(kn) > 2 {
+                    if ldb(Lexer.src+Ast.a(kn)) == 111 {
+                        if ldb(Lexer.src+Ast.a(kn)+1) == 110 { ison = 1; } } }
+                var vn; vn = Ast.mk(1, 1, 0, 0);
+                if Parser.cur() == '=' { Parser.adv();
+                    if Parser.cur() == '$' { Parser.adv();
+                        if Parser.cur() == '(' { Parser.adv();
+                            vn = Parser.expr(); Parser.expect(')'); }
+                        else { vn = Parser.expr(); } }
+                    else { vn = Parser.expr();
+                        if ison != 0 {
+                            var sdb; sdb = Lexer.src + Lexer.sl + Parser.dext;
+                            var dl; dl = Parser.dser(vn, sdb) - sdb;
+                            vn = Ast.mk(2, Syms.sid(Lexer.sl + Parser.dext, dl), 0, 0);
+                            Parser.dext = Parser.dext + dl; } } }
+                var pr; pr = Ast.mk(36, kn, vn, 0);
+                var ac; ac = Ast.mk(8, pr, 0, 0);
+                if atail { *(atail+24) = ac; } else { attrs = ac; }
+                atail = ac;
+            }
+            Parser.adv();
+        }
+        Parser.expect('>');
+        var cfg; cfg = Ast.mk(35, clist, attrs, idpk);
+        var kids; kids = 0; var ktail; ktail = 0;
+        while 1 {
+            var kk; kk = 0;
+            if Parser.cur() == 9 { Parser.adv(); continue; }
+            if Parser.cur() == 10 { Parser.adv(); continue; }
+            if Parser.cur() == 11 { Parser.adv(); continue; }
+            if Parser.cur() == 6 { Parser.die("vc: unclosed tag"); }
+            if Parser.cur() == '<' {
+                if Parser.pk() == '/' { break; }
+                if Parser.pk() == 1 { kk = Ast.mk(8, Parser.vc(), 0, 0); }
+                else { Parser.die("vc: < unexpected"); } }
+            else { if Parser.cur() == '$' { Parser.adv();
+                    var ex2;
+                    if Parser.cur() == '(' { Parser.adv();
+                        ex2 = Parser.expr(); Parser.expect(')'); }
+                    else { ex2 = Parser.expr(); }
+                    kk = Ast.mk(8, Ast.mk(37, ex2, 0, 0), 0, 0); }
+                else { if Parser.cur() == 3 {
+                        kk = Ast.mk(8, Ast.mk(2,
+                            Syms.sid(Parser.off(), Parser.len()), 0,
+                            Lexer.line*0x1000000+Parser.off()), 0, 0);
+                        Parser.adv(); }
+                    else { Parser.die("vc: bad child"); } } }
+            if ktail { *(ktail+24) = kk; } else { kids = kk; }
+            ktail = kk;
+        }
+        Parser.adv(); Parser.adv();
+        if Parser.cur() != 1 { Parser.die("vc: closing name expected"); }
+        Parser.adv(); Parser.expect('>');
+        return Ast.mk(34, no*0x1000000+nl, cfg, kids);
+    }
+    public static int nval(int o, int l) { var p; var v; var c; p = o; v = 0;
+        if l > 2 { if ldb(Lexer.src+p) == 48 { if ldb(Lexer.src+p+1) == 120 {
+            p = p+2;
+            while p < o+l { c = ldb(Lexer.src+p);
+                if c >= 'a' { c = c-87; } else { if c >= 'A' { c = c-55; } else { c = c-48; } }
+                v = v*16+c; p = p+1; }
+            return v; } } }
+        while p < o+l { v = v*10 + (ldb(Lexer.src+p)-48); p = p+1; }
+        return v;
+    }
+    // "123.456" -> IEEE754 f64 биты, целочисленно (n++ без float на этапе
+    // компиляции). num/den нормализуется в [1,2); мантисса — 52 итерации
+    // двоичного деления + округление по guard-биту. Лимит: <=18 значащих цифр.
+    static int fbits(int o, int l) {
+        var p; p = o; var num; num = 0; var fl; fl = 0; var dig; dig = 0;
+        var nd; nd = 0;
+        while p < o+l { var c; c = ldb(Lexer.src+p);
+            if c == 46 { fl = 1; }
+            else { num = num*10 + c - 48; nd = nd+1; if fl { dig = dig+1; } }
+            p = p+1; }
+        if nd > 18 { Parser.die("float literal: more than 18 digits"); }
+        var den; den = 1; var i; i = 0;
+        while i < dig { den = den*10; i = i+1; }
+        if num == 0 { return 0; }
+        var e; e = 0;
+        while num - den >= den { if den > 0x3FFFFFFFFFFFFFFF { break; } den = den*2; e = e+1; }
+        while num < den { num = num*2; e = e-1; }
+        num = num - den;                       // неявная ведущая 1.xxx
+        var mant; mant = 0; i = 0;
+        while i < 52 { num = num*2; mant = mant*2;
+            if num >= den { num = num - den; mant = mant+1; } i = i+1; }
+        num = num*2; if num >= den { mant = mant+1; }
+        if mant >= 0x10000000000000 { mant = 0; e = e+1; }
+        var eb; eb = e + 1023;
+        if eb <= 0 { return 0; }
+        if eb >= 2047 { return 0x7FF0000000000000; }
+        return eb*0x10000000000000 + mant;
+    }
+
+    // ---------- стейтменты ----------
+    static int isdecl() {
+        if Parser.isvkw() { return 1; }
+        if Parser.cur() == '[' { if Parser.pk() == ']' {
+            if *(Lexer.toks+(Parser.tpos+2)*24) == '<' { return 1; } } }
+        if Parser.cur() == '{' { if Parser.pk() == '}' {
+            if *(Lexer.toks+(Parser.tpos+2)*24) == '<' { return 1; } } }
+        if Parser.cur() == '*' { var nt; nt = Parser.pk();
+            if nt == 4 { if *(Lexer.toks+(Parser.tpos+2)*24) == 1 { return 1; } }
+            if nt == 1 { var no; var nl; no = *(Lexer.toks+(Parser.tpos+1)*24+8);
+                nl = *(Lexer.toks+(Parser.tpos+1)*24+16);
+                if Syms.tfind(no,nl) >= 0 { return 1; } } }
+        if Parser.cur() == 1 { if Syms.tfind(Parser.off(), Parser.len()) >= 0 { return 1; } }
+        return 0;
+    }
+    static int isvkw() { if Parser.isk("var") { return 1; } if Parser.isk("auto") { return 1; }
+        if Parser.isk("let") { return 1; }
+        if Parser.isk("int") { return 1; } if Parser.isk("string") { return 1; }
+        if Parser.isk("byte") { return 1; } if Parser.isk("i64") { return 1; }
+        if Parser.isk("bool") { return 1; } if Parser.isk("i32") { return 1; }
+        if Parser.isk("char") { return 1; } if Parser.isk("void") { return 1; }
+        if Parser.isk("float") { return 1; } if Parser.isk("f64") { return 1; }
+        if Parser.isk("double") { return 1; }
+        return 0;
+    }
+    // Type: base=(oi+8)<<24, container=bits 8..15, element ptr=bits 0..7,
+    // container ptr=bits 16..23. `{}` carries its value type; key type is parsed.
+    static void ptype_() {
+        var oi; var pt; var ar; var cp; var pre; var o; var l; var q;
+        oi = 0-2; pt = 0; ar = 0; cp = 0; pre = 0;
+        while Parser.cur() == '*' { pre = pre+1; Parser.adv(); }
+        if Parser.cur() == '[' { Parser.adv(); Parser.expect(']'); Parser.expect('<');
+            Parser.ptype_(); var et; et = Parser.curty;
+            if ((et>>8)&0xFF) != 0 { Parser.die("nested container type unsupported"); }
+            oi = (et>>24)-8; pt = et&0xFF; ar = 1; cp = pre;
+            Parser.expect('>');
+            while Parser.cur() == '*' { cp = cp+1; Parser.adv(); }
+            Parser.curty = (oi+8)*0x1000000 + ar*0x100 + pt + cp*0x10000; return;
+        }
+        if Parser.cur() == '{' { Parser.adv(); Parser.expect('}'); Parser.expect('<');
+            Parser.ptype_(); var kt; kt = Parser.curty;
+            if ((kt>>8)&0xFF) != 0 { Parser.die("nested container type unsupported"); }
+            Parser.expect(','); Parser.ptype_(); var vt; vt = Parser.curty;
+            if ((vt>>8)&0xFF) != 0 { Parser.die("nested container type unsupported"); }
+            oi = (vt>>24)-8; pt = vt&0xFF; ar = 2; cp = pre;
+            Parser.expect('>');
+            while Parser.cur() == '*' { cp = cp+1; Parser.adv(); }
+            Parser.curty = (oi+8)*0x1000000 + ar*0x100 + pt + cp*0x10000; return;
+        }
+        pt = pre;
+        if Parser.isk("var") { Parser.adv(); Parser.curty = 0; return; }
+        if Parser.isk("auto") { Parser.adv(); Parser.curty = 0; return; }
+        if Parser.isk("let") { Parser.adv(); Parser.curty = 0; return; }
+        if Parser.isk("string") { oi = 0-1; pt = pt+1; Parser.adv(); }
+        else { if Parser.isk("byte") { oi = 0-1; Parser.adv(); }
+        else { if Parser.isk("char") { oi = 0-1; Parser.adv(); }
+        else { if Parser.isk("float") { oi = 0-3; Parser.adv(); }
+        else { if Parser.isk("f64") { oi = 0-3; Parser.adv(); }
+        else { if Parser.isk("double") { oi = 0-3; Parser.adv(); }
+        else { if Parser.isvkw() { Parser.adv(); }
+        else { if Parser.cur() == 1 || Parser.cur() == 4 { o = Parser.off(); l = Parser.len();
+            q = Syms.tfind(o,l); if q >= 0 { oi = q; pt = pt+1; } Parser.adv(); } } } } } } } }
+        if Parser.cur() == '[' { Parser.adv(); Parser.expect(']'); ar = 1;
+            while Parser.cur() == '*' { cp = cp+1; Parser.adv(); } }
+        else { while Parser.cur() == '*' { pt = pt+1; Parser.adv(); } }
+        Parser.curty = (oi+8)*0x1000000 + ar*0x100 + pt + cp*0x10000;
+    }
+    static int tyint() { return 6*0x1000000; }        // oi=-2
+    static int tystr() { return 7*0x1000000+1; }      // oi=-1,ptr=1
+    static int tyflt() { return 5*0x1000000; }        // oi=-3: float (f64 bits в qword)
+    static int isflt(int ty) { if ty == 5*0x1000000 { return 1; } return 0; }
+    static int tyobj(int oi) { return (oi+8)*0x1000000+1; }
+    static int isstr(int ty) {                        // любой byte/char-указатель — строка
+        if ((ty>>8)&0xFF) == 0 { if (ty>>24) == 7 { if (ty&0xFF) >= 1 { return 1; } } }
+        return 0;
+    }
+    static int tyoi(int ty) { return (ty>>24)-8; }
+    static int tyof(int n) {
+        var k; k = Ast.k(n);
+        if k == 3 { var o; var l; o = Ast.a(n); l = Ast.b(n);
+            var q; q = Syms.lfind(o,l); if q >= 0 { return *(Syms.loca+q*32+24); }
+            q = Syms.afind(o,l); if q >= 0 { return *(Syms.argt+q*32+24); }
+            if Parser.moi >= 0 { if Parser.mst == 0 {
+                var q5; q5 = Syms.ffind(Parser.moi,o,l);
+                if q5 >= 0 { return *(Syms.ftab+q5*40+32); } } }
+            q = Syms.gfind(o,l); if q >= 0 { return *(Syms.gtab+q*32+16); }
+            return Parser.tyint(); }
+        if k == 25 { if Parser.moi >= 0 { return Parser.tyobj(Parser.moi); } return Parser.tyint(); }
+        if k == 22 { var oi2; oi2 = Syms.tfind(Ast.a(n)/0x1000000, Ast.a(n)%0x1000000);
+            if oi2 >= 0 { return Parser.tyobj(oi2); } return Parser.tyint(); }
+        if k == 18 { var obj3; obj3 = Ast.a(n);
+            if Ast.k(obj3) == 3 { var oi5; oi5 = Syms.tfind(Ast.a(obj3), Ast.b(obj3));
+                if oi5 >= 0 { var qs; qs = Syms.sfind(oi5, Ast.b(n), Ast.c(n));
+                    if qs >= 0 { return *(Syms.stab+qs*32+24); } } }
+            var q3; q3 = Parser.mfield(n,0); if q3 >= 0 { return *(Syms.ftab+q3*40+32); }
+            return Parser.tyint(); }
+        if k == 15 { var t4; t4 = Parser.tyof(Ast.a(n));
+            return t4 - ((t4>>8)&0xFF)*0x100 - ((t4>>16)&0xFF)*0x10000; }
+        if k == 33 { return Parser.tyflt(); }
+        if k == 27 { return Parser.tyint() + 0x100; }
+        if k == 32 { return Parser.tystr(); }
+        if k == 30 { return 7*0x1000000; }
+        if k == 29 { var mvt; mvt = Parser.tyint(); var mvl; mvl = Ast.b(n);
+            if mvl { if Ast.c(mvl) { mvt = Parser.tyof(Ast.a(Ast.c(mvl))); } }
+            return mvt + 0x200; }
+        if k == 38 { var am2; am2 = Ast.b(n);
+            if am2 { return Parser.tyof(Ast.b(am2)); } return Parser.tyint(); }
+        if k == 2 { return Parser.tystr(); }
+        if k == 4 { if Ast.a(n) == 43 {
+            var tb3; var tc3; tb3 = Parser.tyof(Ast.b(n)); tc3 = Parser.tyof(Ast.c(n));
+            if (tb3>>8)&0xFF != 0 { return tb3; }
+            if Parser.isstr(tb3) { if Parser.isstr(tc3) { return Parser.tystr(); }
+                if Parser.isflt(tc3) { return Parser.tystr(); }
+                if (tc3>>24) == 6 { if (tc3&0xFFFFFF) == 0 { return Parser.tystr(); } }
+                if (tc3>>24) == 7 { if (tc3&0xFF) == 0 { return Parser.tystr(); } } }
+            if Parser.isstr(tc3) { if (tb3>>24) == 6 { if (tb3&0xFFFFFF) == 0 {
+                return Parser.tystr(); } } }
+            if Parser.isflt(tb3) { if Parser.isstr(tc3) { return Parser.tystr(); }
+                if Parser.isflt(tc3) { return Parser.tyflt(); }
+                if (tc3>>24) == 6 { if (tc3&0xFFFFFF) == 0 { return Parser.tyflt(); } } }
+            if Parser.isflt(tc3) { if (tb3>>24) == 6 { if (tb3&0xFFFFFF) == 0 { return Parser.tyflt(); } } }
+            if (tb3>>24) == 7 { if (tb3&0xFF) == 0 {
+                if Parser.isstr(tc3) { return Parser.tystr(); } } } }
+            var sh4; sh4 = 0;
+            if Ast.a(n) == 45 { sh4 = 1; } if Ast.a(n) == 42 { sh4 = 1; } if Ast.a(n) == 47 { sh4 = 1; }
+            if sh4 { var tbf; tbf = Parser.tyof(Ast.b(n)); var tcf; tcf = Parser.tyof(Ast.c(n));
+                if Parser.isflt(tbf) { return Parser.tyflt(); }
+                if Parser.isflt(tcf) { return Parser.tyflt(); } }
+            return Parser.tyint(); }
+        if k == 6 { return Parser.tyof(Ast.b(n)); }
+        if k == 28 { return Parser.tyof(Ast.c(n)); }
+        if k == 7 { var cf; cf = Ast.a(n); var cfi; cfi = 0-1;
+            if Ast.k(cf) == 3 { cfi = Parser.findfn(0-1, Ast.a(cf), Ast.b(cf)); }
+            if Ast.k(cf) == 18 { var cob; cob = Ast.a(cf); var coi; coi = 0-1;
+                if Ast.k(cob) == 3 { coi = Syms.tfind(Ast.a(cob), Ast.b(cob)); }
+                if coi < 0 { coi = Parser.tyoi(Parser.tyof(cob)); }
+                if coi >= 0 { cfi = Parser.findfn(coi, Ast.b(cf), Ast.c(cf)); } }
+            if cfi >= 0 { return *(cfi+80); }
+            return Parser.tyint(); }
+        if k == 5 { if Ast.a(n) == 42 { var t5; t5 = Parser.tyof(Ast.b(n));
+                if ((t5>>8)&0xFF) != 0 { if ((t5>>16)&0xFF) > 0 { return t5-0x10000; } }
+                if (t5&0xFF) > 0 { return t5-1; } return t5; }
+            if Ast.a(n) == 38 { var t6; t6 = Parser.tyof(Ast.b(n));
+                if ((t6>>8)&0xFF) != 0 { return t6+0x10000; } return t6+1; }
+            if Ast.a(n) == 45 { var t8; t8 = Parser.tyof(Ast.b(n));
+                if Parser.isflt(t8) { return t8; } }
+            return Parser.tyint(); }
+        return Parser.tyint();
+    }
+    // F#: NL(9) — разделитель, INDENT(10)/DEDENT(11) — блоки отступами
+    static void nl() { while Parser.cur() == 9 { Parser.adv(); } }
+    static int term() { var c; c = Parser.cur();
+        if c == ';' { Parser.adv(); return 1; }
+        if c == 9 { return 1; }
+        if c == 11 { return 1; }
+        if c == '}' { return 1; }
+        if c == 6 { return 1; }
+        Parser.die("expected ; or newline"); return 0; }
+    static int block() {
+        Parser.nl();
+        if Parser.cur() == 10 { Parser.adv(); var n2; n2 = Ast.mk(16,0,0,0); var t2; t2 = 0;
+            while Parser.cur() != 11 {
+                if Parser.cur() == 6 { Parser.die("eof in block"); }
+                Parser.nl(); if Parser.cur() == 11 { break; }
+                var s2; s2 = Parser.stmt();
+                var q2; q2 = Ast.mk(8,s2,0,0);
+                if t2 { *(t2+24) = q2; } else { *(n2+8) = q2; }
+                t2 = q2;
+            }
+            Parser.adv();
+            return n2; }
+        Parser.expect('{'); var n; n = Ast.mk(16,0,0,0); var tail; tail = 0;
+        while Parser.cur() != '}' {
+            if Parser.cur() == 6 { Parser.die("eof in block"); }
+            var s; s = Parser.stmt();
+            var q; q = Ast.mk(8,s,0,0);
+            if tail { *(tail+24) = q; } else { *(n+8) = q; }
+            tail = q;
+        }
+        Parser.adv();
+        return n;
+    }
+    static int stmt() { var t; t = Parser.cur();
+        if t == 4 {
+            if Parser.isk("if") { Parser.adv(); var c; c = Parser.expr();
+                var th; th = Parser.block(); var el; el = 0;
+                Parser.nl(); if Parser.isk("else") { Parser.adv();
+                    if Parser.isk("if") { el = Parser.stmt(); }
+                    else { el = Parser.block(); } }
+                Parser.nl(); if Parser.isk("elif") { el = Parser.stmt(); }
+                return Ast.mk(9,c,th,el); }
+            if Parser.isk("elif") { Parser.adv(); var ce; ce = Parser.expr();
+                var the; the = Parser.block(); var ele; ele = 0;
+                Parser.nl(); if Parser.isk("else") { Parser.adv();
+                    if Parser.isk("if") { ele = Parser.stmt(); }
+                    else { ele = Parser.block(); } }
+                Parser.nl(); if Parser.isk("elif") { ele = Parser.stmt(); }
+                return Ast.mk(9,ce,the,ele); }
+            if Parser.isk("while") { Parser.adv(); var c2; c2 = Parser.expr();
+                return Ast.mk(10,c2,Parser.block(),0); }
+            if Parser.isk("return") { Parser.adv(); var e; e = 0;
+                if Parser.cur() == ';' { e = Ast.mk(1,0,0,0); } else { e = Parser.expr(); }
+                Parser.term(); return Ast.mk(11,e,0,0); }
+            if Parser.isk("ret") { Parser.adv(); Parser.expect('('); var e2; e2 = Parser.expr();
+                Parser.expect(','); var e3; e3 = Parser.expr(); Parser.expect(')'); Parser.term();
+                return Ast.mk(21,e2,e3,0); }
+            if Parser.isk("break") { Parser.adv(); Parser.term(); return Ast.mk(19,1,0,0); }
+            if Parser.isk("continue") { Parser.adv(); Parser.term(); return Ast.mk(19,2,0,0); }
+            if Parser.isk("for") { return Parser.pfor(); }
+        }
+        if Parser.isdecl() { var svpos; svpos = Parser.tpos;
+            Parser.ptype_(); var ty2; ty2 = Parser.curty;
+            if Parser.cur() == 46 { Parser.tpos = svpos; }
+            else {
+            if Parser.cur() == 1 || Parser.cur() == 4 {
+                var no; var nl2; no = Parser.off(); nl2 = Parser.len(); Parser.adv();
+                var init; init = 0;
+                if Parser.cur() == '[' { Parser.adv(); Parser.expect(']');
+                    ty2 = (ty2 & 0xFF000000) + 0x100 + (ty2 & 0xFF); }
+                if Parser.cur() == '=' { Parser.adv(); init = Parser.expr(); }
+                if ty2 == 0 { if init { ty2 = Parser.tyof(init); } else { ty2 = Parser.tyint(); } }
+                Syms.lget(no,nl2,ty2);
+                Parser.term();
+                return Ast.mk(12,no,init,nl2);
+            }
+            Parser.die("bad decl");
+            }
+        }
+        var e4; e4 = Parser.expr(); Parser.term();
+        return e4;
+    }
+
+    // for (x : coll) | for (init; cond; inc)
+    static int pfor() {
+        Parser.adv(); Parser.expect('(');
+        var each; var vo; var vl; var ety; var save;
+        each = 0; save = Parser.tpos; ety = 0;
+        if Parser.pk() == ':' { each = 1; vo = Parser.off(); vl = Parser.len(); Parser.adv(); Parser.adv(); }
+        else { if Parser.isdecl() {
+            Parser.ptype_(); ety = Parser.curty;
+            if Parser.cur() == 1 { vo = Parser.off(); vl = Parser.len(); Parser.adv();
+                if Parser.cur() == ':' { each = 1; Parser.adv(); } }
+            if each == 0 { Parser.tpos = save; }
+        } }
+        if each {
+            var coll; coll = Parser.expr(); Parser.expect(')');
+            var cty; cty = ety;
+            if cty == 0 { cty = Parser.tyof(coll);
+                cty = cty - ((cty>>8)&0xFF)*0x100 - ((cty>>16)&0xFF)*0x10000; }
+            var qv2; qv2 = Syms.lget(vo,vl,cty);
+            var qc; qc = Syms.locp;
+            *(Syms.loca+qc*32) = 0-1; *(Syms.loca+qc*32+8) = 0;
+            *(Syms.loca+qc*32+16) = 0-((qc-Syms.locbase+1)*8); *(Syms.loca+qc*32+24) = 0;
+            Syms.locp = Syms.locp+1;
+            var qi; qi = Syms.locp;
+            *(Syms.loca+qi*32) = 0-1; *(Syms.loca+qi*32+8) = 0;
+            *(Syms.loca+qi*32+16) = 0-((qi-Syms.locbase+1)*8); *(Syms.loca+qi*32+24) = 0;
+            Syms.locp = Syms.locp+1;
+            return Ast.mk(23,Ast.mk(3,vo,vl,qc*65536+qi),coll,Parser.block());
+        }
+        var init; init = 0;
+        if Parser.cur() != ';' {
+            if Parser.isdecl() {
+                Parser.ptype_(); var ty3; ty3 = Parser.curty;
+                var no3; var nl4; no3 = Parser.off(); nl4 = Parser.len(); Parser.adv();
+                Syms.lget(no3,nl4,ty3);
+                if Parser.cur() == '=' { Parser.adv(); init = Ast.mk(12,no3,Parser.expr(),nl4); }
+                else { init = Ast.mk(12,no3,0,nl4); }
+                Parser.expect(';');
+            } else { init = Parser.stmt(); }
+        } else { Parser.adv(); }
+        var c3; c3 = 0; if Parser.cur() != ';' { c3 = Parser.expr(); } Parser.expect(';');
+        var inc; inc = 0; if Parser.cur() != ')' { inc = Parser.expr(); } Parser.expect(')');
+        var body3; body3 = Parser.block();
+        var wseq; wseq = Ast.mk(8,body3,0,0); *(wseq+24) = Ast.mk(8,inc,0,0);
+        var wblk; wblk = Ast.mk(16,wseq,0,0);
+        var wn; wn = Ast.mk(10,c3,wblk,0);
+        var outer; outer = Ast.mk(8,init,0,0); *(outer+24) = Ast.mk(8,wn,0,0);
+        return Ast.mk(16,outer,0,0);
+    }
+
+    // type X { members }
+    public static void ptyped() {
+        Parser.adv();
+        var to; var tl; to = Parser.off(); tl = Parser.len(); Parser.adv();
+        var oi; oi = Syms.tget(to,tl);
+        if Parser.cur() == '=' { Parser.adv(); Parser.ptyped_i(oi); return; }
+        Parser.expect('{');
+        while Parser.cur() != '}' {
+            if Parser.cur() == 6 { Parser.die("eof in type"); }
+            var st2; st2 = 0;
+            while 1 {
+                if Parser.isk("public") { Parser.adv(); continue; }
+                if Parser.isk("private") { Parser.adv(); continue; }
+                if Parser.isk("protected") { Parser.adv(); continue; }
+                if Parser.isk("static") { st2 = 1; Parser.adv(); continue; }
+                break;
+            }
+            // ctor: X(...) — имя == типу, без типа
+            if Parser.cur() == 1 { if Parser.pk() == '(' {
+                if Syms.seqo(Parser.off(), Parser.len(), to, tl) {
+                    var co; var cl; co = Parser.off(); cl = Parser.len(); Parser.adv();
+                    Parser.pfn_tail(oi, st2, co, cl); continue;
+                }
+            } }
+            Parser.ptype_(); var mty; mty = Parser.curty;
+            if Parser.cur() != 1 { if Parser.cur() != 4 { Parser.die("member name expected"); } }
+            var mo2; var ml2; mo2 = Parser.off(); ml2 = Parser.len(); Parser.adv();
+            if Parser.cur() == '(' { Parser.pfn_tail(oi, st2, mo2, ml2); continue; }
+            if st2 { var sq; sq = Syms.sget(oi,mo2,ml2,mty);
+                if Parser.cur() == '=' { Parser.adv();
+                    *(Syms.sinit+sq*8) = Parser.expr(); } } else {
+                var fq; fq = Syms.fget(oi,mo2,ml2,mty);
+                if Parser.cur() == '=' { Parser.adv();
+                    *(Syms.finit+fq*8) = Parser.expr(); } }
+            while Parser.cur() == ',' { Parser.adv();
+                mo2 = Parser.off(); ml2 = Parser.len(); Parser.adv();
+                if st2 { var sq2; sq2 = Syms.sget(oi,mo2,ml2,mty);
+                    if Parser.cur() == '=' { Parser.adv();
+                        *(Syms.sinit+sq2*8) = Parser.expr(); } } else {
+                    var fq2; fq2 = Syms.fget(oi,mo2,ml2,mty);
+                    if Parser.cur() == '=' { Parser.adv();
+                        *(Syms.finit+fq2*8) = Parser.expr(); } } }
+            Parser.expect(';');
+        }
+        Parser.adv();
+    }
+
+    // type Name = INDENT-блок: поля 'T name(, name)*' и методы 'let m _ args ='
+    static void ptyped_i(int oi) {
+        Parser.nl(); Parser.expect(10);
+        while 1 {
+            Parser.nl();
+            var c; c = Parser.cur();
+            if c == 11 { Parser.adv(); break; }
+            if c == 6 { Parser.die("eof in type"); }
+            var st2; st2 = 0;
+            while 1 {
+                if Parser.isk("public") { Parser.adv(); continue; }
+                if Parser.isk("private") { Parser.adv(); continue; }
+                if Parser.isk("protected") { Parser.adv(); continue; }
+                if Parser.isk("static") { st2 = 1; Parser.adv(); continue; }
+                break;
+            }
+            if Parser.isk("let") { Parser.adv(); Parser.plet_m(oi, st2); continue; }
+            Parser.ptype_(); var mty; mty = Parser.curty;
+            if Parser.cur() != 1 { if Parser.cur() != 4 { Parser.die("member name expected"); } }
+            var mo2; var ml2; mo2 = Parser.off(); ml2 = Parser.len(); Parser.adv();
+            if st2 { var sq; sq = Syms.sget(oi,mo2,ml2,mty);
+                if Parser.cur() == '=' { Parser.adv();
+                    *(Syms.sinit+sq*8) = Parser.expr(); } } else {
+                var fq; fq = Syms.fget(oi,mo2,ml2,mty);
+                if Parser.cur() == '=' { Parser.adv();
+                    *(Syms.finit+fq*8) = Parser.expr(); } }
+            while Parser.cur() == ',' { Parser.adv();
+                mo2 = Parser.off(); ml2 = Parser.len(); Parser.adv();
+                if st2 { var sq2; sq2 = Syms.sget(oi,mo2,ml2,mty);
+                    if Parser.cur() == '=' { Parser.adv();
+                        *(Syms.sinit+sq2*8) = Parser.expr(); } } else {
+                    var fq2; fq2 = Syms.fget(oi,mo2,ml2,mty);
+                    if Parser.cur() == '=' { Parser.adv();
+                        *(Syms.finit+fq2*8) = Parser.expr(); } } }
+        }
+    }
+
+    // fn name(...) | mods [type] name(...) -> t
+    public static int pfn() { var st; st = 0;
+        while 1 {
+            if Parser.isk("public") { Parser.adv(); continue; }
+            if Parser.isk("private") { Parser.adv(); continue; }
+            if Parser.isk("protected") { Parser.adv(); continue; }
+            if Parser.isk("static") { st = 1; Parser.adv(); continue; }
+            break;
+        }
+        if Parser.isk("fn") { Parser.curty = Parser.tyint(); Parser.adv(); } else { Parser.ptype_(); }
+        var no; var nl2; no = Parser.off(); nl2 = Parser.len(); Parser.adv();
+        return Parser.pfn_tail(0-1, st, no, nl2);
+    }
+    static int pfn_tail(int oi, int st, int no, int nl2) {
+        var rty; rty = Parser.curty;
+        Syms.argbase = Syms.argp;
+        Parser.expect('(');
+        while Parser.cur() != ')' {
+            var isty; isty = 0;
+            if Parser.cur() == 4 { isty = 1; }
+            if Parser.cur() == 1 { if Parser.pk() == 1 { isty = 1; } if Parser.pk() == '*' { isty = 1; }
+                if Parser.pk() == '[' { isty = 1; } }
+            if Parser.cur() == '[' { isty = 1; }
+            if Parser.cur() == '{' { isty = 1; }
+            if Parser.cur() == '*' { isty = 1; }
+            var pty; pty = Parser.tyint();
+            if isty { Parser.ptype_(); pty = Parser.curty;
+                if Str.seq(Lexer.src,no,nl2,"main") {
+                    pty = pty - ((pty>>16)&0xFF)*0x10000; } }
+            Syms.aget(Parser.off(), Parser.len(), pty); Parser.adv();
+            if Parser.cur() == ',' { Parser.adv(); }
+        }
+        Parser.adv();
+        if Parser.cur() == 11582 { Parser.adv(); Parser.ptype_(); rty = Parser.curty; }
+        Syms.locbase = Syms.locp;
+        var body; body = Parser.block();
+        var fi; fi = Parser.finf + Parser.nf*88;
+        *(fi) = no; *(fi+8) = nl2; *(fi+16) = body; *(fi+24) = Syms.argp-Syms.argbase;
+        *(fi+32) = Syms.locbase; *(fi+40) = Syms.locp;
+        *(fi+48) = Syms.argbase; *(fi+56) = Syms.argp; *(fi+64) = st; *(fi+72) = oi;
+        *(fi+80) = rty;
+        Parser.nf = Parser.nf + 1;
+        var q; q = Parser.fntab + Parser.fntp*24;
+        *(q) = no; *(q+8) = nl2; *(q+16) = oi; Parser.fntp = Parser.fntp + 1;
+        if Str.seq(Lexer.src,no,nl2,"main") { Parser.mo = no; Parser.ml = nl2; Parser.ma = Syms.argp-Syms.argbase; Parser.moi_m = oi; }
+        return fi;
+    }
+
+    // ---------- emit выражений ----------
+    static void ename(int n) { var o; var l; o = Ast.a(n); l = Ast.b(n);
+        var q; q = Syms.lfind(o,l);
+        if q >= 0 { Emit.ldf(*(Syms.loca+q*32+16)); return; }
+        q = Syms.afind(o,l);
+        if q >= 0 { Emit.ldf((Syms.nargs-1-*(Syms.argt+q*32+16))*8); return; }
+        if Parser.moi >= 0 { if Parser.mst == 0 {
+            var q4; q4 = Syms.ffind(Parser.moi,o,l);
+            if q4 >= 0 { Emit.ldf(Syms.nargs*8); Emit.pushi(*(Syms.ftab+q4*40+24)*8);
+                Emit.op("add"); Emit.op("ld64"); return; } } }
+        if Str.seq(Lexer.src,o,l,"gsz") { Emit.pushdz("gsz"); Emit.op("ld64"); return; }
+        q = Syms.gfind(o,l);
+        if q >= 0 { Emit.pushd(o,l); Emit.op("ld64"); return; }
+        q = Syms.cfind(o,l);
+        if q >= 0 { Emit.pushi(*(Syms.ctab+q*24+16)); return; }
+        if Parser.findfn(0-1,o,l) >= 0 { Parser.fnlit(o,l); Emit.pushi(Syms.sid(o,l)); return; }
+        Parser.srcloc(Ast.c(n));
+        prn("npp: undeclared '"); sys(1, Lexer.src+o, l); prn("'\n"); exit(1);
+    }
+    static int elval(int n) { var o; var l; var k; k = Ast.k(n);
+        if k == 18 { var ob; ob = Ast.a(n);
+            if Ast.k(ob) == 3 { var oi; oi = Syms.tfind(Ast.a(ob), Ast.b(ob));
+                if oi >= 0 { var qs; qs = Syms.sfind(oi, Ast.b(n), Ast.c(n));
+                    if qs >= 0 { return 0x40000 + qs; } } }
+            Parser.lvobj = ob;
+            var qm; qm = Parser.mfield(n,1);
+            return 0x30000 + *(Syms.ftab+qm*40+24)*8;
+        }
+        if k == 15 { Parser.lvobj = Ast.a(n); Parser.lvidx = Ast.b(n); return 0x50000; }
+        if k == 5 { if Ast.a(n) == 42 { Parser.lvobj = Ast.b(n); return 0x60000; } }
+        o = Ast.a(n); l = Ast.b(n);
+        var q; q = Syms.lfind(o,l);
+        if q >= 0 { return *(Syms.loca+q*32+16); }
+        q = Syms.afind(o,l);
+        if q >= 0 { return 0x10000 + (Syms.nargs-1-*(Syms.argt+q*32+16))*8; }
+        if Parser.moi >= 0 { if Parser.mst == 0 {
+            var q4; q4 = Syms.ffind(Parser.moi,o,l);
+            if q4 >= 0 { return 0x70000 + *(Syms.ftab+q4*40+24)*8; } } }
+        q = Syms.gfind(o,l);
+        if q >= 0 { return 0x20000 + q; }
+        if Str.seq(Lexer.src,o,l,"gsz") { return 0x80000; }
+        if k == 3 { Parser.srcloc(Ast.c(n));
+            prn("npp: undeclared '"); sys(1, Lexer.src+o, l); prn("'\n"); exit(1); }
+        Parser.die("bad lvalue"); return 0;
+    }
+    static void est(int a) {
+        if a >= 0x80000 { Emit.pushdz("gsz"); Emit.op("st64"); return; }
+        if a >= 0x70000 { Emit.ldf(Syms.nargs*8); Emit.pushi(a-0x70000);
+            Emit.op("add"); Emit.op("st64"); return; }
+        if a >= 0x60000 { Parser.eexpr(Parser.lvobj); Emit.op("st64"); return; }
+        if a >= 0x50000 { Parser.eexpr(Parser.lvobj);
+            var at2; at2 = Parser.tyof(Parser.lvobj);
+            if (at2>>16)&0xFF { Emit.op("ld64"); }
+            Parser.eexpr(Parser.lvidx);
+            if (at2>>8)&0xFF { Emit.pushi(1); Emit.op("add"); }
+            Emit.pushi(8); Emit.op("mul"); Emit.op("add"); Emit.op("st64"); return; }
+        if a >= 0x40000 { var si; si = a-0x40000;
+            Emit.ins("pushd ");
+            Emit.slice(*(Syms.ttab+*(Syms.stab+si*32)*24), *(Syms.ttab+*(Syms.stab+si*32)*24+8));
+            Emit.i8(36);
+            Emit.slice(*(Syms.stab+si*32+8), *(Syms.stab+si*32+16));
+            Emit.i8(10); Emit.op("st64"); return; }
+        if a >= 0x30000 { Parser.eexpr(Parser.lvobj); Emit.pushi(a-0x30000);
+            Emit.op("add"); Emit.op("st64"); return; }
+        if a >= 0x20000 { var g; g = a-0x20000;
+            Emit.pushd(*(Syms.gtab+g*32), *(Syms.gtab+g*32+8)); Emit.op("st64"); return; }
+        if a >= 0x10000 { Emit.stf(a-0x10000); return; }
+        Emit.stf(a);
+    }
+    static int mfield(int n, int die_) {
+        var ob; var o; var l; ob = Ast.a(n); o = Ast.b(n); l = Ast.c(n);
+        var oi; oi = Parser.tyoi(Parser.tyof(ob));
+        if oi < 0 { if die_ { Parser.die("member on non-object"); } return 0-1; }
+        var q; q = Syms.ffind(oi,o,l);
+        if q < 0 { if die_ { Parser.die("no such field"); } }
+        return q;
+    }
+    static void emember(int n) {
+        var ob; var o; var l; ob = Ast.a(n); o = Ast.b(n); l = Ast.c(n);
+        if Ast.k(ob) == 3 { var oi; oi = Syms.tfind(Ast.a(ob), Ast.b(ob));
+            if oi >= 0 { var qs; qs = Syms.sfind(oi,o,l);
+                if qs >= 0 {
+                    Emit.ins("pushd ");
+                    Emit.slice(*(Syms.ttab+oi*24), *(Syms.ttab+oi*24+8));
+                    Emit.i8(36); Emit.slice(o,l); Emit.i8(10);
+                    Emit.op("ld64"); return; }
+                Parser.die("no static field"); } }
+        var q2; q2 = Parser.mfield(n,1);
+        Parser.eexpr(ob); Emit.pushi(*(Syms.ftab+q2*40+24)*8); Emit.op("add"); Emit.op("ld64");
+    }
+    static int findfn(int oi, int o, int l) { var i; i = 0;
+        while i < Parser.nf { var fi; fi = Parser.finf+i*88;
+            if *(fi+72) == oi { if Syms.seqo(*(fi),*(fi+8),o,l) { return fi; } }
+            i = i+1; }
+        return 0-1; }
+    // то же, но имя — asciiz-литерал (для синтетических вызовов без src-оффсета)
+    static int findfns(int oi, string s) { var i; i = 0;
+        while i < Parser.nf { var fi; fi = Parser.finf+i*88;
+            if *(fi+72) == oi { if Str.seq(Lexer.src,*(fi),*(fi+8),s) { return fi; } }
+            i = i+1; }
+        return 0-1; }
+    static void earg(int an, int pty) {
+
+        if Ast.k(an) == 5 { if Ast.a(an) == 38 { var ain; ain = Ast.b(an);
+            if Ast.k(ain) == 29 { if ((pty>>8)&0xFF) == 2 { if ((pty>>16)&0xFF) == 1 {
+                Parser.emaplit(ain, pty-0x10000); Emit.callz("__box"); return; } } }
+            Parser.eexpr(an); return; } }
+        var aty; aty = Parser.tyof(an); var dd; dd = pty - aty;
+
+        if Parser.isflt(aty) + Parser.isflt(pty) == 1 {
+            Parser.eexpr(an);
+            if Parser.isflt(pty) { Emit.op("i2f"); } else { Emit.op("f2i"); }
+            return; }
+        if dd == 1 || dd == 0x10000 { Parser.tnote(an, aty, pty); Parser.ebox(an); return; }
+
+        if (pty>>24) == 7 { if (pty&0xFF) == 2 { if (aty>>24) == 7 { if (aty&0xFF) == 0 {
+            Parser.eexpr(an); Emit.callz("__charstr"); Emit.callz("__box"); return; } } } }
+        var cc; cc = Parser.tcompat(aty, pty);
+
+        if cc == 2 { Parser.twarn(an, aty, pty); }
+        if cc == 0 { var isz; isz = 0;
+            if Ast.k(an) == 1 { if Ast.a(an) == 0 { isz = 1; } }
+            if isz == 0 { Parser.terr(an, aty, pty); } }
+
+        Parser.eexpr(an);
+    }
+    static void emit_callargs(int args, int fi) {
+        var named; named = 0; var scan; scan = args;
+        while scan { if Ast.k(*(scan+8)) == 28 { named = 1; break; } scan = *(scan+24); }
+        var base; var end; base = 0; end = 0;
+        if fi >= 0 { base = *(fi+48); end = *(fi+56); }
+        if named == 0 { var aa; aa = args; var pp; pp = 0;
+            while aa { if base+pp < end { Parser.earg(*(aa+8), *(Syms.argt+(base+pp)*32+24)); }
+                else { Parser.eexpr(*(aa+8)); }
+                pp = pp+1; aa = *(aa+24); } return; }
+        if fi < 0 { Parser.die("named args need a local signature"); }
+        var p; p = 0;
+        while base+p < end {
+            var found; found = 0; var pos; var ai; pos = 0; ai = args;
+            while ai { var an; an = *(ai+8);
+                if Ast.k(an) == 28 {
+                    if Syms.seqo(Ast.a(an),Ast.b(an),*(Syms.argt+(base+p)*32),*(Syms.argt+(base+p)*32+8)) {
+                        found = Ast.c(an); } }
+                else { if pos == p { found = an; } pos = pos+1; }
+                ai = *(ai+24); }
+            if found == 0 { Parser.die("missing named argument"); }
+            Parser.earg(found, *(Syms.argt+(base+p)*32+24)); p = p+1;
+        }
+    }
+    static void ecallm(int oi, int o, int l) {
+        Emit.ins("call ");
+        Emit.slice(*(Syms.ttab+oi*24), *(Syms.ttab+oi*24+8));
+        Emit.i8(36); Emit.slice(o,l); Emit.i8(10);
+    }
+    static void eexpr(int n) {
+        var k; k = Ast.k(n);
+        if k == 38 {                        // match: scrut на стеке, dup+eq по рукавам
+            var zend; zend = Parser.nlbl; Parser.nlbl = zend+1;
+            Parser.eexpr(Ast.a(n));         // [scrut]
+            var am; am = Ast.b(n);
+            while am {
+                var pat; pat = Ast.a(am);
+                var wild; wild = 0;
+                if Ast.k(pat) == 3 { if Str.seq(Lexer.src, Ast.a(pat), Ast.b(pat), "_") { wild = 1; } }
+                if wild == 0 {
+                    var zf; zf = Parser.nlbl; Parser.nlbl = zf+1;
+                    Emit.op("dup"); Parser.eexpr(pat); Emit.op("eq"); Emit.jz(zf);
+                    Emit.op("pop");
+                    Parser.eexpr(Ast.b(am));
+                    Emit.jmp(zend); Emit.lab(zf);
+                } else { Emit.op("pop"); Parser.eexpr(Ast.b(am)); }
+                am = *(am+24); }
+            Emit.lab(zend); return; }
+        if k == 34 { Parser.evc(n); return; }
+        if k == 1 { Emit.pushi(Ast.a(n)); return; }
+        if k == 33 { Emit.pushi(Ast.a(n)); return; }   // float-литерал: f64-биты
+        if k == 2 { Emit.ins("pushd s"); Emit.num(Ast.a(n)); Emit.i8(10); return; }
+        if k == 3 { Parser.ename(n); return; }
+        if k == 4 { Parser.ebin(n); return; }
+        if k == 5 { Parser.eun(n); return; }
+        if k == 6 { var ttv; ttv = Parser.tyof(Ast.a(n)); var rtv; rtv = Parser.tyof(Ast.b(n));
+            var lhs; lhs = Ast.a(n);
+            // `X += e` (десугар == `X = X + e` с общим узлом X) на объекте
+            // с методом add → `X.add(e)`, без переприсваивания.
+            var addf; addf = Ast.b(n);
+            if Ast.k(addf) == 4 { if Ast.a(addf) == 43 { if Ast.b(addf) == lhs {
+                var loi; loi = Parser.tyoi(ttv);
+                if loi >= 0 { var afi; afi = Parser.findfns(loi,"add");
+                    if afi >= 0 {
+                        Parser.eexpr(lhs);
+                        Parser.emit_callargs(Ast.mk(8,Ast.c(addf),0,0), afi);
+                        Parser.ecallm(loi, *(afi), *(afi+8));
+                        Emit.pushi(0); return; } } } } }
+            if Ast.k(lhs) == 15 { var mo; mo = Ast.a(lhs); var mot; mot = Parser.tyof(mo);
+                if ((mot>>8)&0xFF) == 2 {
+                    Parser.eexpr(mo);
+                    if (mot>>16)&0xFF { Emit.op("ld64"); }
+                    Parser.eexpr(Ast.b(lhs));
+                    var mvt; mvt = mot - ((mot>>8)&0xFF)*0x100 - ((mot>>16)&0xFF)*0x10000;
+                    Parser.earg(Ast.b(n), mvt);
+                    Emit.callz("__mapset");
+                    if (mot>>16)&0xFF { var dref; dref = Ast.mk(5,42,mo,0);
+                        Parser.est(Parser.elval(dref)); }
+                    else { Parser.est(Parser.elval(mo)); }
+                    Emit.pushi(0); return; } }
+            if Ast.k(Ast.b(n)) == 29 { if ((ttv>>8)&0xFF) == 2 {
+                Parser.emaplit(Ast.b(n), ttv); Parser.est(Parser.elval(lhs)); Emit.pushi(0); return; } }
+            if Ast.k(Ast.b(n)) == 5 { if Ast.a(Ast.b(n)) == 38 { if Ast.k(Ast.b(Ast.b(n))) == 29 {
+                if ((ttv>>8)&0xFF) == 2 { if ((ttv>>16)&0xFF) == 1 {
+                    Parser.emaplit(Ast.b(Ast.b(n)), ttv-0x10000); Emit.callz("__box");
+                    Parser.est(Parser.elval(lhs)); Emit.pushi(0); return; } } } } }
+            if Ast.k(Ast.b(n)) == 27 { if (ttv>>16)&0xFF { Parser.ebox(Ast.b(n));
+                Parser.est(Parser.elval(lhs)); Emit.pushi(0); return; } }
+            if Parser.isflt(ttv) + Parser.isflt(rtv) == 1 {
+                Parser.eexpr(Ast.b(n));
+                if Parser.isflt(ttv) { Emit.op("i2f"); } else { Emit.op("f2i"); }
+                Parser.est(Parser.elval(lhs)); Emit.pushi(0); return; }
+            var ddf; ddf = ttv - rtv;
+            if ddf == 1 || ddf == 0x10000 { Parser.tnote(Ast.b(n), rtv, ttv); Parser.ebox(Ast.b(n)); }
+            else { if ((ttv>>24)&0xFF) >= 6 { var cc2; cc2 = Parser.tcompat(rtv, ttv);
+                if cc2 == 2 { Parser.twarn(Ast.b(n), rtv, ttv); }
+                if cc2 == 0 { Parser.terr(Ast.b(n), rtv, ttv); } }
+                Parser.eexpr(Ast.b(n)); }
+            Parser.est(Parser.elval(lhs)); Emit.pushi(0); return; }
+        if k == 7 { Parser.ecall2(n); return; }
+        if k == 28 { Parser.eexpr(Ast.c(n)); return; }
+        if k == 15 { var t7; t7 = Parser.tyof(Ast.a(n));
+            if ((t7>>8)&0xFF) == 2 { Parser.eexpr(Ast.a(n));
+                if (t7>>16)&0xFF { Emit.op("ld64"); }
+                Parser.eexpr(Ast.b(n)); Emit.callz("__mapget"); return; }
+            Parser.eexpr(Ast.a(n));
+            if (t7>>16)&0xFF { Emit.op("ld64"); }               // []<T> *p -> fat array
+            Parser.eexpr(Ast.b(n));
+            if (t7>>8)&0xFF { Emit.pushi(1); Emit.op("add"); }   // fat-array: [count,elems]
+            Emit.pushi(8); Emit.op("mul"); Emit.op("add"); Emit.op("ld64"); return; }
+        if k == 18 { Parser.emember(n); return; }
+        if k == 22 { var oi; oi = Syms.tfind(Ast.a(n)/0x1000000, Ast.a(n)%0x1000000);
+            if oi < 0 { Parser.die("unknown type in new"); }
+
+            Emit.pushi(*(Syms.ttab+oi*24+16)*8); Emit.sys(3);
+            var tn; var tl; tn = Ast.a(n)/0x1000000; tl = Ast.a(n)%0x1000000;
+            var hc; hc = Parser.hasctor(oi);
+            if hc == 0 { hc = Parser.hasfinit(oi); }
+            if Ast.b(n) { if Parser.hasctor(oi) == 0 { Parser.die("ctor args but no ctor"); } }
+
+            if hc { Emit.op("dup");
+                var cfi; cfi = Parser.findfn(oi,tn,tl);
+
+                Parser.emit_callargs(Ast.b(n),cfi);
+
+                Emit.ins("call ");
+                Emit.slice(*(Syms.ttab+oi*24), *(Syms.ttab+oi*24+8));
+                Emit.i8(36);
+                Emit.slice(*(Syms.ttab+oi*24), *(Syms.ttab+oi*24+8));
+                Emit.i8(10);
+                Emit.op("pop");
+            }
+            return; }
+        if k == 25 { Emit.ldf(Syms.nargs*8); return; }
+        if k == 27 { var en; en = Ast.a(n);
+            Emit.pushi((en+1)*8); Emit.sys(3);       // [count, e0..] — [a]
+            Emit.op("dup"); Emit.pushi(0); Emit.op("add"); Emit.pushi(en);
+            Emit.op("swap"); Emit.op("st64");
+            var el2; var ei; el2 = Ast.b(n); ei = 0;
+            while el2 {
+                Emit.op("dup"); Emit.pushi((ei+1)*8); Emit.op("add");
+                Parser.eexpr(*(el2+8)); Emit.op("swap"); Emit.op("st64");
+                el2 = *(el2+24); ei = ei+1;
+            }
+            return; }
+        if k == 26 { var x3; x3 = Parser.nlbl; Parser.nlbl = x3+1; var z3; z3 = Parser.nlbl; Parser.nlbl = z3+1;
+            Parser.eexpr(Ast.a(n)); Emit.jz(x3);
+            Parser.eexpr(Ast.b(n)); Emit.jmp(z3);
+            Emit.lab(x3); Parser.eexpr(Ast.c(n)); Emit.lab(z3); return; }
+        if k == 29 { Parser.emaplit(n, 0); return; }
+        if k == 30 { Emit.pushi(Ast.a(n)); return; }
+        if k == 32 { var sa; sa = Ast.b(n);
+            Parser.eexpr(Ast.a(n));
+            Parser.eexpr(*(sa+8));
+            Parser.eexpr(*(*(sa+24)+8));
+            Emit.callz("__slice"); Parser.slc = 1; return; }
+        Parser.die("bad expr node");
+    }
+    // evc — опускает vc-ноду (kind34) в вызовы __vc_*:
+    //   pushd sTAG; call __vc_node            -> node на стеке
+    //   per cls/attr/child: dup; <args>; call __vc_*; pop
+    static void evc(int n) {
+        var np; np = Ast.a(n);
+        Emit.ins("pushd s"); Emit.num(Syms.sid(np/0x1000000, np%0x1000000));
+        Emit.i8(10); Emit.callz("__vc_node");
+        var cfg; cfg = Ast.b(n);
+        if cfg {
+            var cls; cls = Ast.a(cfg);
+            while cls { var cn; cn = *(cls+8);
+                Emit.op("dup");
+                Emit.ins("pushd s"); Emit.num(Syms.sid(Ast.a(cn), Ast.b(cn)));
+                Emit.i8(10);
+                Emit.callz("__vc_class"); Emit.op("pop");
+                cls = *(cls+24); }
+            var idpk; idpk = Ast.c(cfg);
+            if idpk {
+                Emit.op("dup");
+                Emit.ins("pushd s"); Emit.num(Syms.sid(idpk/0x1000000, idpk%0x1000000));
+                Emit.i8(10);
+                Emit.callz("__vc_id"); Emit.op("pop"); }
+            var at; at = Ast.b(cfg);
+            while at { var pr; pr = *(at+8); var kn; kn = Ast.a(pr);
+                Emit.op("dup");
+                Emit.ins("pushd s"); Emit.num(Syms.sid(Ast.a(kn), Ast.b(kn)));
+                Emit.i8(10);
+                Parser.eexpr(Ast.b(pr));
+                Emit.callz("__vc_attr"); Emit.op("pop");
+                at = *(at+24); }
+        }
+        var kds; kds = Ast.c(n);
+        while kds { var ch; ch = *(kds+8);
+            Emit.op("dup");
+            if Ast.k(ch) == 2 { Parser.eexpr(ch); Emit.callz("__vc_addtext"); }
+            else { if Ast.k(ch) == 37 { Parser.eexpr(Ast.a(ch));
+                    Emit.callz("__vc_addout"); }
+                else { Parser.eexpr(ch); Emit.callz("__vc_add"); } }
+            Emit.op("pop");
+            kds = *(kds+24); }
+    }
+    static void emaplit(int n, int mty) {
+        var vt; vt = 0;
+        if mty { vt = mty - ((mty>>8)&0xFF)*0x100 - ((mty>>16)&0xFF)*0x10000; }
+        else { var ml0; ml0 = Ast.b(n); if ml0 { if Ast.c(ml0) { vt = Parser.tyof(Ast.a(Ast.c(ml0))); } } }
+        var pc; pc = Ast.a(n);
+        Emit.pushi((pc*2+1)*8); Emit.sys(3);                     // [count, k, v, k, v..]
+        Emit.op("dup"); Emit.pushi(0); Emit.op("add"); Emit.pushi(pc);
+        Emit.op("swap"); Emit.op("st64");
+        var ml; ml = Ast.b(n); var mi; mi = 0;
+        while ml {
+            Emit.op("dup"); Emit.pushi((mi+1)*8); Emit.op("add");
+            if mi%2 { Parser.earg(*(ml+8), vt); }
+            else { Parser.eexpr(*(ml+8)); }
+            Emit.op("swap"); Emit.op("st64");
+            ml = *(ml+24); mi = mi+1;
+        }
+    }
+    static void ebin(int n) {
+        var o; o = Ast.a(n);
+        if o == 9766 { var x; x = Parser.nlbl; Parser.nlbl = x+1; var y; y = Parser.nlbl; Parser.nlbl = y+1;
+            Parser.eexpr(Ast.b(n)); Emit.pushi(0); Emit.op("ne"); Emit.jz(x);
+            Parser.eexpr(Ast.c(n)); Emit.pushi(0); Emit.op("ne"); Emit.jmp(y);
+            Emit.lab(x); Emit.pushi(0); Emit.lab(y); return; }
+        if o == 31868 { var x2; x2 = Parser.nlbl; Parser.nlbl = x2+1; var y2; y2 = Parser.nlbl; Parser.nlbl = y2+1;
+            Parser.eexpr(Ast.b(n)); Emit.pushi(0); Emit.op("ne"); Emit.pushi(0); Emit.op("ne");
+            Emit.jz(x2); Emit.pushi(1); Emit.jmp(y2);
+            Emit.lab(x2); Parser.eexpr(Ast.c(n)); Emit.pushi(0); Emit.op("ne"); Emit.lab(y2); return; }
+        var fop; fop = 0;
+        if o == 43 { fop = 1; } if o == 45 { fop = 1; } if o == 42 { fop = 1; }
+        if o == 47 { fop = 1; } if o == 37 { fop = 1; }
+        if o == 15677 { fop = 1; } if o == 8509 { fop = 1; }
+        if o == '<' { fop = 1; } if o == '>' { fop = 1; }
+        if o == 15421 { fop = 1; } if o == 15933 { fop = 1; }
+        if fop { var tfl; var tfr; tfl = Parser.tyof(Ast.b(n)); tfr = Parser.tyof(Ast.c(n));
+            if Parser.isflt(tfl) + Parser.isflt(tfr) {
+                if o == 37 { Parser.die("no % on float"); }
+                if o == 43 {
+                    if Parser.isstr(tfl) { if Parser.isflt(tfr) {
+                        Parser.eexpr(Ast.b(n)); Parser.eexpr(Ast.c(n));
+                        Emit.callz("__ftoa"); Emit.callz("__strcat"); return; } }
+                    if Parser.isflt(tfl) { if Parser.isstr(tfr) {
+                        Parser.eexpr(Ast.b(n)); Parser.eexpr(Ast.c(n));
+                        Emit.op("swap"); Emit.callz("__ftoa"); Emit.op("swap");
+                        Emit.callz("__strcat"); return; } } }
+                Parser.eexpr(Ast.b(n));
+                if Parser.isflt(tfl) == 0 { Emit.op("i2f"); }
+                Parser.eexpr(Ast.c(n));
+                if Parser.isflt(tfr) == 0 { Emit.op("i2f"); }
+                if o == 43 { Emit.op("fadd"); return; }
+                if o == 45 { Emit.op("fsub"); return; }
+                if o == 42 { Emit.op("fmul"); return; }
+                if o == 47 { Emit.op("fdiv"); return; }
+                if o == 15677 { Emit.op("feq"); return; }
+                if o == 8509 { Emit.op("fne"); return; }
+                if o == '<' { Emit.op("flt"); return; }
+                if o == '>' { Emit.op("fgt"); return; }
+                if o == 15421 { Emit.op("fle"); return; }
+                if o == 15933 { Emit.op("fge"); return; } } }
+        Parser.eexpr(Ast.b(n)); Parser.eexpr(Ast.c(n));
+        if o == 43 {
+            var tb2; var tc2; var cat; tb2 = Parser.tyof(Ast.b(n)); tc2 = Parser.tyof(Ast.c(n)); cat = 0;
+            if ((tb2>>8)&0xFF) == 1 { Emit.callz("__apush"); return; }
+            if (tb2>>24) == 7 { if (tb2&0xFF) == 0 { if Parser.isstr(tc2) {
+                Emit.op("swap"); Emit.callz("__charstr"); Emit.op("swap"); cat = 1; } } }
+            if (tc2>>24) == 7 { if (tc2&0xFF) == 0 { if Parser.isstr(tb2) {
+                Emit.callz("__charstr"); cat = 1; } } }
+            if cat == 0 { if Parser.isstr(tb2) { if Parser.isstr(tc2) { cat = 1; } } }
+            if cat == 0 { if Parser.isstr(tb2) { if Parser.isstr(tc2) == 0 {
+                if (tc2>>24) == 6 { Emit.callz("__itoa"); cat = 1; } } } }
+            if cat == 0 { if Parser.isstr(tc2) { if Parser.isstr(tb2) == 0 {
+                if (tb2>>24) == 6 { Emit.op("swap"); Emit.callz("__itoa");
+                    Emit.op("swap"); cat = 1; } } } }
+            if cat { Emit.callz("__strcat"); return; }
+            Emit.op("add"); return; }
+        if o == 45 { Emit.op("sub"); return; }
+        if o == 42 { Emit.op("mul"); return; } if o == 47 { Emit.op("div"); return; }
+        if o == 37 { Emit.op("mod"); return; }
+        if o == 15677 { Emit.op("eq"); return; } if o == 8509 { Emit.op("ne"); return; }
+        if o == '<' { Emit.op("lt"); return; } if o == '>' { Emit.op("gt"); return; }
+        if o == 15421 { Emit.op("le"); return; } if o == 15933 { Emit.op("ge"); return; }
+        if o == '&' { Emit.op("and"); return; } if o == '|' { Emit.op("or"); return; }
+        if o == '^' { Emit.op("xor"); return; }
+        if o == 15420 { Emit.op("shl"); return; } if o == 15934 { Emit.op("shr"); return; }
+        Parser.die("bad binop");
+    }
+    static void eun(int n) {
+        var o; o = Ast.a(n);
+        if o == 38 { Parser.eaddr(Ast.b(n)); return; }
+        Parser.eexpr(Ast.b(n));
+        if o == 45 { if Parser.isflt(Parser.tyof(Ast.b(n))) {
+            var sm; sm = 1<<63; Emit.pushi(sm); Emit.op("xor"); return; }
+            Emit.op("neg"); return; }
+        if o == 33 { Emit.pushi(0); Emit.op("eq"); return; }
+        if o == 126 { Emit.op("not"); return; }
+        if o == 42 { Emit.op("ld64"); return; }
+        Parser.die("bad unop");
+    }
+    static void ebox(int n) {                 // значение -> указатель: lvalue→адрес, иначе __box
+        var k2; k2 = Ast.k(n);
+        if k2 == 5 { if Ast.a(n) == 38 { Parser.eexpr(n); return; } }
+        if k2 == 3 || k2 == 18 || k2 == 15 { Parser.eaddr(n); return; }
+        if k2 == 5 { if Ast.a(n) == 42 { Parser.eaddr(n); return; } }
+        Parser.eexpr(n); Emit.callz("__box");
+    }
+    static void eaddr(int n) {
+        if Ast.k(n) == 1 || Ast.k(n) == 2 || Ast.k(n) == 30 || Ast.k(n) == 27 || Ast.k(n) == 29 {
+            Parser.eexpr(n); Emit.callz("__box"); return; }
+        var a; a = Parser.elval(n);
+        if a >= 0x80000 { Emit.pushdz("gsz"); return; }
+        if a >= 0x70000 { Emit.ldf(Syms.nargs*8); Emit.pushi(a-0x70000); Emit.op("add"); return; }
+        if a >= 0x60000 { Parser.eexpr(Parser.lvobj); return; }
+        if a >= 0x50000 { Parser.eexpr(Parser.lvobj);
+            var at; at = Parser.tyof(Parser.lvobj);
+            if (at>>16)&0xFF { Emit.op("ld64"); }
+            Parser.eexpr(Parser.lvidx);
+            if (at>>8)&0xFF { Emit.pushi(1); Emit.op("add"); }
+            Emit.pushi(8); Emit.op("mul"); Emit.op("add"); return; }
+        if a >= 0x40000 { var si; si = a-0x40000; Emit.ins("pushd ");
+            Emit.slice(*(Syms.ttab+*(Syms.stab+si*32)*24), *(Syms.ttab+*(Syms.stab+si*32)*24+8));
+            Emit.i8(36); Emit.slice(*(Syms.stab+si*32+8), *(Syms.stab+si*32+16)); Emit.i8(10); return; }
+        if a >= 0x30000 { Parser.eexpr(Parser.lvobj); Emit.pushi(a-0x30000); Emit.op("add"); return; }
+        if a >= 0x20000 { var g; g = a-0x20000;
+            Emit.pushd(*(Syms.gtab+g*32),*(Syms.gtab+g*32+8)); return; }
+        if a >= 0x10000 { Emit.ins("lea "); Emit.hex(a-0x10000,28); Emit.i8(10); return; }
+        if a < 0 { Emit.ins("lea "); Emit.hex(a,28); Emit.i8(10); return; }
+        Parser.die("address-of unsupported lvalue");
+    }
+    static void ecall2(int n) {
+        var f; f = Ast.a(n); var args; args = Ast.b(n);
+        if Ast.k(f) == 3 {
+            var o; var l; o = Ast.a(f); l = Ast.b(f);
+
+            if Str.seq(Lexer.src,o,l,"print") {
+                var aa; aa = args;
+                while aa { var a; a = *(aa+8);
+                    if Ast.k(a) == 2 { Parser.eexpr(a); var s; s = Ast.a(a);
+                        var q; q = Syms.sbuf + s*16; var ul; ul = 0; var jj; jj = 0;
+                        while jj < *(q+8) { if ldb(Lexer.src+*(q)+jj) == 92 { jj = jj+1; }
+                            ul = ul+1; jj = jj+1; }
+                        Emit.pushi(ul); Emit.sys(1); }
+                    else { var ta; ta = Parser.tyof(a);
+                        if Parser.isflt(ta) { Parser.eexpr(a); Emit.callz("__ftoa"); Emit.op("dup");
+                            Emit.callz("__strlen"); Emit.sys(1); }
+                        else { if Parser.isstr(ta) { Parser.eexpr(a); Emit.op("dup");
+                            Emit.callz("__strlen"); Emit.sys(1); }
+                        else { if (ta>>24) == 7 { if (ta&0xFF) == 0 {
+                            Parser.eexpr(a); Emit.callz("__box"); Emit.pushi(1); Emit.sys(1); } }
+                        else { Parser.eexpr(a); Emit.sys(2); } } } }
+                    aa = *(aa+24);
+                }
+                Emit.pushi(0); return;
+            }
+            if Str.seq(Lexer.src,o,l,"strlen") { if args { Parser.eexpr(*(args+8)); }
+                Emit.callz("__strlen"); return; }
+            if Str.seq(Lexer.src,o,l,"pint") { if args { Parser.eexpr(*(args+8)); } Emit.sys(2); Emit.pushi(0); return; }
+            if Str.seq(Lexer.src,o,l,"exit") { if args { Parser.eexpr(*(args+8)); } Emit.sys(0); Emit.pushi(0); return; }
+            if Str.seq(Lexer.src,o,l,"alloc") { if args { Parser.eexpr(*(args+8)); } Emit.sys(3); return; }
+            if Str.seq(Lexer.src,o,l,"fread") { if args { Parser.eexpr(*(args+8)); } Emit.sys(5);
+                Emit.pushdz("gsz"); Emit.op("st64"); return; }
+            if Str.seq(Lexer.src,o,l,"fwrite") { var a5; a5 = args;
+                if a5 { Parser.eexpr(*(a5+8)); a5 = *(a5+24); }
+                if a5 { Parser.eexpr(*(a5+8)); a5 = *(a5+24); }
+                if a5 { Parser.eexpr(*(a5+8)); }
+                Emit.sys(4); Emit.pushi(0); return; }
+            if Str.seq(Lexer.src,o,l,"nsocket") { var a6; a6 = args;
+                if a6 { Parser.eexpr(*(a6+8)); a6 = *(a6+24); }
+                if a6 { Parser.eexpr(*(a6+8)); a6 = *(a6+24); }
+                if a6 { Parser.eexpr(*(a6+8)); }
+                Emit.sys(6); return; }
+            if Str.seq(Lexer.src,o,l,"nsend") { var a7; a7 = args;
+                if a7 { Parser.eexpr(*(a7+8)); a7 = *(a7+24); }
+                if a7 { Parser.eexpr(*(a7+8)); a7 = *(a7+24); }
+                if a7 { Parser.eexpr(*(a7+8)); }
+                Emit.sys(7); return; }
+            if Str.seq(Lexer.src,o,l,"nrecv") { var a8; a8 = args;
+                if a8 { Parser.eexpr(*(a8+8)); a8 = *(a8+24); }
+                if a8 { Parser.eexpr(*(a8+8)); a8 = *(a8+24); }
+                if a8 { Parser.eexpr(*(a8+8)); }
+                Emit.sys(8); return; }
+            if Str.seq(Lexer.src,o,l,"nclose") { if args { Parser.eexpr(*(args+8)); } Emit.sys(9); return; }
+            if Str.seq(Lexer.src,o,l,"nexec") { if args { Parser.eexpr(*(args+8)); } Emit.sys(10); return; }
+            if Str.seq(Lexer.src,o,l,"nsleep") { if args { Parser.eexpr(*(args+8)); } Emit.sys(11); Emit.pushi(0); return; }
+            if Str.seq(Lexer.src,o,l,"ntime") { Emit.sys(12); return; }
+            if Str.seq(Lexer.src,o,l,"fappend") { var a9; a9 = args;
+                if a9 { Parser.eexpr(*(a9+8)); a9 = *(a9+24); }
+                if a9 { Parser.eexpr(*(a9+8)); a9 = *(a9+24); }
+                if a9 { Parser.eexpr(*(a9+8)); }
+                Emit.sys(13); Emit.pushi(0); return; }
+            if Str.seq(Lexer.src,o,l,"nlisten") { var aA; aA = args;
+                if aA { Parser.eexpr(*(aA+8)); aA = *(aA+24); }
+                if aA { Parser.eexpr(*(aA+8)); }
+                Emit.sys(14); return; }
+            if Str.seq(Lexer.src,o,l,"naccept") { if args { Parser.eexpr(*(args+8)); }
+                Emit.sys(15); return; }
+            if Str.seq(Lexer.src,o,l,"ldb") { if args { Parser.eexpr(*(args+8)); } Emit.op("ld8"); return; }
+            if Str.seq(Lexer.src,o,l,"ldw") { if args { Parser.eexpr(*(args+8)); } Emit.op("ld16"); return; }
+            if Str.seq(Lexer.src,o,l,"ldd") { if args { Parser.eexpr(*(args+8)); } Emit.op("ld32"); return; }
+            if Str.seq(Lexer.src,o,l,"call1") { Parser.fncall(args,1); return; }
+            if Str.seq(Lexer.src,o,l,"call2") { Parser.fncall(args,2); return; }
+            if Str.seq(Lexer.src,o,l,"call3") { Parser.fncall(args,3); return; }
+            if Str.seq(Lexer.src,o,l,"call4") { Parser.fncall(args,4); return; }
+            if Str.seq(Lexer.src,o,l,"stb") { if args { Parser.eexpr(*(args+8)); Parser.eexpr(*(*(args+24)+8)); }
+                Emit.op("swap"); Emit.op("st8"); Emit.pushi(0); return; }
+            if Str.seq(Lexer.src,o,l,"stw") { if args { Parser.eexpr(*(args+8)); Parser.eexpr(*(*(args+24)+8)); }
+                Emit.op("swap"); Emit.op("st16"); Emit.pushi(0); return; }
+            if Str.seq(Lexer.src,o,l,"std") { if args { Parser.eexpr(*(args+8)); Parser.eexpr(*(*(args+24)+8)); }
+                Emit.op("swap"); Emit.op("st32"); Emit.pushi(0); return; }
+            if Str.seq(Lexer.src,o,l,"sys") {
+                if args { var sn; sn = *(args+8);
+                    if Ast.k(sn) == 1 { var a2; a2 = *(args+24);
+                        while a2 { Parser.eexpr(*(a2+8)); a2 = *(a2+24); }
+                        Emit.sys(Ast.a(sn)); return; } }
+                Parser.die("sys: первый аргумент — целочисленный литерал"); }
+            Parser.emit_callargs(args,Parser.findfn(0-1,o,l));
+            Emit.call(o,l); return;
+        }
+        if Ast.k(f) == 18 {
+            var ob; var o2; var l2; ob = Ast.a(f); o2 = Ast.b(f); l2 = Ast.c(f);
+            var oi; oi = 0-1;
+            if Ast.k(ob) == 3 { oi = Syms.tfind(Ast.a(ob), Ast.b(ob)); }
+            if oi >= 0 {
+                Parser.emit_callargs(args,Parser.findfn(oi,o2,l2));
+                Parser.ecallm(oi, o2, l2); return;
+            }
+            var oi2; oi2 = Parser.tyoi(Parser.tyof(ob));
+            if oi2 < 0 { Parser.srcloc(Ast.c(n)); sys(1,"rcvr=",5); Parser.typrn(Parser.tyof(ob));
+                sys(1," name=",6); sys(1,Lexer.src+o2,l2); sys(1,"\n",1);
+                Parser.die("method on non-object"); }
+            Parser.eexpr(ob);
+            Parser.emit_callargs(args,Parser.findfn(oi2,o2,l2));
+            Parser.ecallm(oi2, o2, l2); return;
+        }
+        Parser.die("bad callee");
+    }
+    // fn-литералы: `fn X` -> intern-id; callN -> __fndispN (сравнение sid)
+    static void fnlit(int o, int l) { var i; i = 0;
+        while i < Parser.fnp { var q0; q0 = Parser.fntb + i*16;
+            if Syms.seqo(*(q0), *(q0+8), o, l) { return; }
+            i = i+1; }
+        var q; q = Parser.fntb + Parser.fnp*16; *(q) = o; *(q+8) = l;
+        Parser.fnp = Parser.fnp+1;
+    }
+    static void fncall(int args, int na) {
+        if na > Parser.fnmax { Parser.fnmax = na; }
+        var a; a = args;
+        while a { Parser.eexpr(*(a+8)); a = *(a+24); }
+        Emit.ins("call __fndisp"); Emit.i8(48+na); Emit.i8(10);
+    }
+    static void efndisp(int na) {
+        Emit.i8(10); Emit.s("__fndisp"); Emit.i8(48+na); Emit.i8(58); Emit.i8(10);
+        Emit.enter(0);
+        var i; i = 0;
+        while i < Parser.fnp { var q; q = Parser.fntb + i*16;
+            Emit.ldf(na*8);
+            Emit.pushi(Syms.sid(*(q), *(q+8)));
+            Emit.op("eq");
+            var z; z = Parser.nlbl; Parser.nlbl = z+1;
+            Emit.jz(z);
+            var j; j = 1;
+            while j <= na { Emit.ldf((na-j)*8); j = j+1; }
+            Emit.call(*(q), *(q+8));
+            Emit.stf(na*8); Emit.leave(na*8); Emit.op("ret");
+            Emit.lab(z);
+            i = i+1; }
+        Emit.pushi(0); Emit.stf(na*8); Emit.leave(na*8); Emit.op("ret");
+    }
+    static void eslice() {
+        Emit.s("\n__slice:\n        enter 00000028\n        ldf 00000010\n        ldf 00000008\n        sub\n        stf fffffff8\n        ldf fffffff8\n        pushi 0000000000000001\n        add\n        sys 03\n        stf fffffff0\n        pushi 0000000000000000\n        stf ffffffe8\nLSL0:\n        ldf ffffffe8\n        ldf fffffff8\n        lt\n        jz LSL1\n        ldf fffffff0\n        ldf ffffffe8\n        add\n        ldf 00000000\n        ldf 00000008\n        add\n        ldf ffffffe8\n        add\n        ld8\n        swap\n        st8\n        pushi 0000000000000000\n        pop\n        ldf ffffffe8\n        pushi 0000000000000001\n        add\n        stf ffffffe8\n        pushi 0000000000000000\n        pop\n        jmp LSL0\nLSL1:\n        ldf fffffff0\n        ldf fffffff8\n        add\n        pushi 0000000000000000\n        swap\n        st8\n        ldf fffffff0\n        stf 00000000\n        leave 00000000\n        ret\n");
+    }
+    static void estmt(int n) {
+        var k; k = Ast.k(n);
+        if k == 8 { var s; s = n; while s { Parser.estmt(*(s+8)); s = *(s+24); } return; }
+        if k == 16 { var s2; s2 = Ast.a(n); while s2 { Parser.estmt(*(s2+8)); s2 = *(s2+24); } return; }
+        if k == 12 { var o; var l; o = Ast.a(n); l = Ast.c(n);
+            var q; q = Syms.lfind(o,l);
+            if Ast.b(n) { var dty; dty = *(Syms.loca+q*32+24); var aty; aty = Parser.tyof(Ast.b(n));
+                var dd; dd = dty - aty;
+                if Ast.k(Ast.b(n)) == 29 { if ((dty>>8)&0xFF) == 2 {
+                    Parser.emaplit(Ast.b(n), dty); } else { Parser.eexpr(Ast.b(n)); } }
+                else { if Ast.k(Ast.b(n)) == 27 { if (dty>>16)&0xFF { Parser.ebox(Ast.b(n)); }
+                    else { Parser.eexpr(Ast.b(n)); } }
+                else { if dd == 1 || dd == 0x10000 { Parser.ebox(Ast.b(n)); }
+                    else { Parser.earg(Ast.b(n), dty); } } } }
+            else { Emit.pushi(0); }
+            Emit.stf(*(Syms.loca+q*32+16)); return; }
+        if k == 9 { var x; x = Parser.nlbl; Parser.nlbl = x+1; var z; z = Parser.nlbl; Parser.nlbl = z+1;
+            Parser.eexpr(Ast.a(n)); Emit.jz(x);
+            Parser.estmt(Ast.b(n));
+            if Ast.c(n) { Emit.jmp(z); Emit.lab(x); Parser.estmt(Ast.c(n)); Emit.lab(z); }
+            else { Emit.lab(x); }
+            return; }
+        if k == 10 { var w; var x2; w = Parser.nlbl; Parser.nlbl = w+1; x2 = Parser.nlbl; Parser.nlbl = x2+1;
+            var ow; var ox; ow = Parser.wl; ox = Parser.wx;
+            Parser.wl = w; Parser.wx = x2;
+            Emit.lab(w); Parser.eexpr(Ast.a(n)); Emit.jz(x2);
+            Parser.estmt(Ast.b(n)); Emit.jmp(w); Emit.lab(x2);
+            Parser.wl = ow; Parser.wx = ox; return; }
+        if k == 11 { Parser.earg(Ast.a(n), Parser.rty); Emit.stf(Parser.ro); Emit.leave(Parser.ro); Emit.op("ret"); return; }
+        if k == 19 { if Ast.a(n) == 1 { Emit.jmp(Parser.wx); } else { Emit.jmp(Parser.wl); } return; }
+        if k == 21 { Parser.eexpr(Ast.a(n)); Emit.stf(0-8);
+            Parser.eexpr(Ast.b(n)); Emit.stf(0-16);
+            Emit.leave(0-16); Emit.op("ret"); return; }
+        if k == 23 { var vn; vn = Ast.a(n);
+            var vo; var vl; vo = Ast.a(vn); vl = Ast.b(vn);
+            var qc; var qi; qc = Ast.c(vn)/65536; qi = Ast.c(vn)%65536;
+            var qv; qv = Syms.lfind(vo,vl);
+            var w4; var x4; w4 = Parser.nlbl; Parser.nlbl = w4+1; x4 = Parser.nlbl; Parser.nlbl = x4+1;
+            var ow4; var ox4; ow4 = Parser.wl; ox4 = Parser.wx;
+            Parser.wl = w4; Parser.wx = x4;
+            Parser.eexpr(Ast.b(n)); Emit.stf(*(Syms.loca+qc*32+16));
+            Emit.pushi(0); Emit.stf(*(Syms.loca+qi*32+16));
+            Emit.lab(w4);
+            Emit.ldf(*(Syms.loca+qi*32+16));
+            Emit.ldf(*(Syms.loca+qc*32+16)); Emit.op("ld64");
+            Emit.op("lt"); Emit.jz(x4);
+            Emit.ldf(*(Syms.loca+qc*32+16));
+            Emit.ldf(*(Syms.loca+qi*32+16)); Emit.pushi(1); Emit.op("add");
+            Emit.pushi(8); Emit.op("mul"); Emit.op("add"); Emit.op("ld64");
+            Emit.stf(*(Syms.loca+qv*32+16));
+            Parser.estmt(Ast.c(n));
+            Emit.ldf(*(Syms.loca+qi*32+16)); Emit.pushi(1); Emit.op("add");
+            Emit.stf(*(Syms.loca+qi*32+16));
+            Emit.jmp(w4); Emit.lab(x4);
+            Parser.wl = ow4; Parser.wx = ox4; return; }
+        Parser.eexpr(n); Emit.op("pop");
+    }
+    static void emit_finits(int oi) { var q; q = 0;
+        while q < Syms.fop_ {
+            if *(Syms.ftab+q*40) == oi { var ini; ini = *(Syms.finit+q*8);
+                if ini {
+                    Parser.eexpr(ini);
+                    Emit.ldf(Syms.nargs*8);
+                    Emit.pushi(*(Syms.ftab+q*40+24)*8);
+                    Emit.op("add"); Emit.op("st64"); } }
+            q = q+1; }
+    }
+    static int hasfinit(int oi) { var q; q = 0;
+        while q < Syms.fop_ {
+            if *(Syms.ftab+q*40) == oi { if *(Syms.finit+q*8) { return 1; } }
+            q = q+1; }
+        return 0; }
+    static int hasctor(int oi) { var i; i = 0;
+        while i < Parser.fntp { var fq; fq = Parser.fntab + i*24;
+            if *(fq+16) == oi {
+                if Syms.seqo(*(fq), *(fq+8), *(Syms.ttab+oi*24), *(Syms.ttab+oi*24+8)) { return 1; } }
+            i = i+1; }
+        return 0; }
+    static void efn(int fi) {
+        var o; var l; var st; var na2; var lc; var oi;
+        o = *(fi); l = *(fi+8); na2 = *(fi+24); lc = *(fi+40)-*(fi+32);
+
+        Syms.locbase = *(fi+32); Syms.locp = *(fi+40);
+        Syms.argbase = *(fi+48); Syms.argp = *(fi+56);
+        st = *(fi+64); oi = *(fi+72);
+        Syms.nargs = na2; Parser.moi = oi; Parser.mst = st; Parser.rty = *(fi+80);
+        if oi >= 0 { if st == 0 { Parser.ro = na2*8; } else {
+            if na2 == 0 { Parser.ro = 0-8; } else { Parser.ro = (na2-1)*8; } } }
+        else { if na2 == 0 { Parser.ro = 0-8; } else { Parser.ro = (na2-1)*8; } }
+        Emit.i8(10);
+        if oi >= 0 { Emit.slice(*(Syms.ttab+oi*24), *(Syms.ttab+oi*24+8)); Emit.i8(36); }
+        Emit.slice(o,l); Emit.i8(58); Emit.i8(10);
+        Emit.enter(lc*8);
+        var i; i = 0;
+        while i < lc { Emit.pushi(0); Emit.stf(0-((i+1)*8)); i = i+1; }
+        if oi >= 0 { if st == 0 {
+            if Syms.seqo(*(Syms.ttab+oi*24), *(Syms.ttab+oi*24+8), o, l) {
+                Parser.emit_finits(oi); } } }
+        Parser.estmt(*(fi+16));
+        if Str.seq(Lexer.src,o,l,"main") == 0 {
+            Emit.pushi(0); Emit.stf(Parser.ro); Emit.leave(Parser.ro); Emit.op("ret");
+        } else {
+            Emit.op("sys 00"); Emit.op("halt");
+        }
+    }
+    static void earginit() {
+        Emit.s("__arginit:\n        enter 00000090\n        pushi 0000000000000000\n        stf fffffff8\n        pushi 0000000000000000\n        stf fffffff0\n        pushi 0000000000000000\n        stf ffffffe8\n        pushi 0000000000000000\n        stf ffffffe0\n        pushi 0000000000000000\n        stf ffffffd8\n        pushi 0000000000000000\n        stf ffffffd0\n        pushi 0000000000000000\n        stf ffffffc8\n        pushi 0000000000000000\n        stf ffffffc0\n        pushi 0000000000000000\n        stf ffffffb8\n        pushi 0000000000000000\n        stf ffffffb0\n        pushi 0000000000000000\n        stf ffffffa8\n        pushi 0000000000000000\n        stf ffffffa0\n        pushi 0000000000000000\n        stf ffffff98\n        pushi 0000000000000000\n        stf ffffff90\n        pushi 0000000000000000\n        stf ffffff88\n        pushi 0000000000000000\n        stf ffffff80\n        pushi 0000000000000000\n        stf ffffff78\n        pushi 0000000000000000\n        stf ffffff70\n        pushi 0000000000000000\n        stf fffffff8\n        pushd __inargs\n        sys 05\n        pushd gsz\n        st64\n        stf fffffff8\n        pushi 0000000000000000\n        pop\n        pushi 0000000000000008\n        sys 03\n        pushd __args\n        st64\n        pushi 0000000000000000\n        pop\n        pushi 0000000000000000\n        pushd __args\n        ld64\n        st64\n        pushi 0000000000000000\n        pop\n        pushi 0000000000000008\n        sys 03\n        pushd __kws\n        st64\n        pushi 0000000000000000\n        pop\n        pushi 0000000000000000\n        pushd __kws\n        ld64\n        st64\n        pushi 0000000000000000\n        pop\n        ldf fffffff8\n        pushi 0000000000000000\n        eq\n        jz LG0\n        pushi 0000000000000000\n        stf fffffff8\n        leave fffffff8\n        ret\n\nLG0:\n        pushi 0000000000000000\n        stf fffffff0\n        pushd gsz\n        ld64\n        stf fffffff0\n        pushi 0000000000000000\n        pop\n        pushi 0000000000000000\n        stf ffffffe8\n        pushi 0000000000000000\n        stf ffffffe0\n        pushi 0000000000000000\n        stf ffffffd8\n        pushi 0000000000000000\n        stf ffffffd0\n        pushi 0000000000010000\n        sys 03\n        stf ffffffe8\n        pushi 0000000000000000\n        pop\n        pushi 0000000000010000\n        sys 03\n        stf ffffffe0\n        pushi 0000000000000000\n        pop\n        pushi 0000000000000000\n        stf ffffffd8\n        pushi 0000000000000000\n        pop\n        pushi 0000000000000000\n        stf ffffffd0\n        pushi 0000000000000000\n        pop\n        pushi 0000000000000000\n        stf ffffffc8\n        pushi 0000000000000000\n        stf ffffffc0\n        pushi 0000000000010000\n        sys 03\n        stf ffffffc8\n        pushi 0000000000000000\n        pop\n        pushi 0000000000000000\n        stf ffffffc0\n        pushi 0000000000000000\n        pop\n        pushi 0000000000000000\n        stf ffffffb8\n        pushi 0000000000000000\n        stf ffffffb0\n        pushi 0000000000000000\n        stf ffffffa8\n        pushi 0000000000000000\n        stf ffffffa0\n        pushi 0000000000000000\n        stf ffffff98\n        pushi 0000000000000000\n        stf ffffff90\n        pushi 0000000000000000\n        stf ffffffb8\n        pushi 0000000000000000\n        pop\n\nLG2:\n        ldf ffffffb8\n        ldf fffffff0\n        lt\n        jz LG3\n\nLG4:\n        ldf ffffffb8\n        ldf fffffff0\n        lt\n        jz LG5\n        ldf fffffff8\n        ldf ffffffb8\n        add\n        ld8\n        stf ffffffa8\n        pushi 0000000000000000\n        pop\n        ldf ffffffa8\n        pushi 0000000000000020\n        eq\n        jz LG6\n        ldf ffffffb8\n        pushi 0000000000000001\n        add\n        stf ffffffb8\n        pushi 0000000000000000\n        pop\n        jmp LG4\n\nLG6:\n        ldf ffffffa8\n        pushi 000000000000000a\n        eq\n        jz LG8\n        ldf ffffffb8\n        pushi 0000000000000001\n        add\n        stf ffffffb8\n        pushi 0000000000000000\n        pop\n        jmp LG4\n\nLG8:\n        ldf ffffffa8\n        pushi 000000000000000d\n        eq\n        jz LG10\n        ldf ffffffb8\n        pushi 0000000000000001\n        add\n        stf ffffffb8\n        pushi 0000000000000000\n        pop\n        jmp LG4\n\nLG10:\n        jmp LG5\n        jmp LG4\n\nLG5:\n        ldf ffffffb8\n        ldf fffffff0\n        ge\n        jz LG12\n        jmp LG3\n\nLG12:\n        ldf ffffffb8\n        stf ffffffb0\n        pushi 0000000000000000\n        pop\n\nLG14:\n        ldf ffffffb8\n        ldf fffffff0\n        lt\n        jz LG15\n        ldf fffffff8\n        ldf ffffffb8\n        add\n        ld8\n        stf ffffffa8\n        pushi 0000000000000000\n        pop\n        ldf ffffffa8\n        pushi 0000000000000020\n        eq\n        jz LG16\n        jmp LG15\n\nLG16:\n        ldf ffffffa8\n        pushi 000000000000000a\n        eq\n        jz LG18\n        jmp LG15\n\nLG18:\n        ldf ffffffa8\n        pushi 000000000000000d\n        eq\n        jz LG20\n        jmp LG15\n\nLG20:\n        ldf ffffffb8\n        pushi 0000000000000001\n        add\n        stf ffffffb8\n        pushi 0000000000000000\n        pop\n        jmp LG14\n\nLG15:\n        ldf ffffffb8\n        ldf ffffffb0\n        sub\n        stf ffffff90\n        pushi 0000000000000000\n        pop\n        ldf ffffff90\n        pushi 0000000000000000\n        eq\n        jz LG22\n        ldf ffffffb8\n        pushi 0000000000000001\n        add\n        stf ffffffb8\n        pushi 0000000000000000\n        pop\n        jmp LG2\n\nLG22:\n        pushi 0000000000000000\n        pushi 0000000000000001\n        sub\n        stf ffffff98\n        pushi 0000000000000000\n        pop\n        ldf ffffffb0\n        stf ffffffa0\n        pushi 0000000000000000\n        pop\n\nLG24:\n        ldf ffffffa0\n        ldf ffffffb8\n        lt\n        jz LG25\n        ldf fffffff8\n        ldf ffffffa0\n        add\n        ld8\n        pushi 000000000000003d\n        eq\n        jz LG26\n        ldf ffffffa0\n        stf ffffff98\n        pushi 0000000000000000\n        pop\n        jmp LG25\n\nLG26:\n        ldf ffffffa0\n        pushi 0000000000000001\n        add\n        stf ffffffa0\n        pushi 0000000000000000\n        pop\n        jmp LG24\n\nLG25:\n        ldf ffffff98\n        ldf ffffffb0\n        gt\n        jz LG28\n        pushi 0000000000000000\n        stf ffffff88\n        ldf ffffffc8\n        ldf ffffffc0\n        add\n        stf ffffff88\n        pushi 0000000000000000\n        pop\n        ldf ffffffb0\n        stf ffffffa0\n        pushi 0000000000000000\n        pop\n\nLG30:\n        ldf ffffffa0\n        ldf ffffff98\n        lt\n        jz LG31\n        ldf ffffffc8\n        ldf ffffffc0\n        add\n        ldf fffffff8\n        ldf ffffffa0\n        add\n        ld8\n        swap\n        st8\n        pushi 0000000000000000\n        pop\n        ldf ffffffc0\n        pushi 0000000000000001\n        add\n        stf ffffffc0\n        pushi 0000000000000000\n        pop\n        ldf ffffffa0\n        pushi 0000000000000001\n        add\n        stf ffffffa0\n        pushi 0000000000000000\n        pop\n        jmp LG30\n\nLG31:\n        ldf ffffffc8\n        ldf ffffffc0\n        add\n        pushi 000000000000003d\n        swap\n        st8\n        pushi 0000000000000000\n        pop\n        ldf ffffffc0\n        pushi 0000000000000001\n        add\n        stf ffffffc0\n        pushi 0000000000000000\n        pop\n        ldf ffffff98\n        pushi 0000000000000001\n        add\n        stf ffffffa0\n        pushi 0000000000000000\n        pop\n\nLG32:\n        ldf ffffffa0\n        ldf ffffffb8\n        lt\n        jz LG33\n        ldf ffffffc8\n        ldf ffffffc0\n        add\n        ldf fffffff8\n      \n");
+        Emit.s("  ldf ffffffa0\n        add\n        ld8\n        swap\n        st8\n        pushi 0000000000000000\n        pop\n        ldf ffffffc0\n        pushi 0000000000000001\n        add\n        stf ffffffc0\n        pushi 0000000000000000\n        pop\n        ldf ffffffa0\n        pushi 0000000000000001\n        add\n        stf ffffffa0\n        pushi 0000000000000000\n        pop\n        jmp LG32\n\nLG33:\n        ldf ffffffc8\n        ldf ffffffc0\n        add\n        pushi 0000000000000000\n        swap\n        st8\n        pushi 0000000000000000\n        pop\n        ldf ffffffc0\n        pushi 0000000000000001\n        add\n        stf ffffffc0\n        pushi 0000000000000000\n        pop\n        ldf ffffff88\n        ldf ffffffe0\n        ldf ffffffd0\n        pushi 0000000000000008\n        mul\n        add\n        st64\n        pushi 0000000000000000\n        pop\n        ldf ffffffd0\n        pushi 0000000000000001\n        add\n        stf ffffffd0\n        pushi 0000000000000000\n        pop\n        jmp LG29\n\nLG28:\n        pushi 0000000000000000\n        stf ffffff80\n        ldf ffffff90\n        pushi 0000000000000001\n        add\n        sys 03\n        stf ffffff80\n        pushi 0000000000000000\n        pop\n        pushi 0000000000000000\n        stf ffffffa0\n        pushi 0000000000000000\n        pop\n\nLG34:\n        ldf ffffffa0\n        ldf ffffff90\n        lt\n        jz LG35\n        ldf ffffff80\n        ldf ffffffa0\n        add\n        ldf fffffff8\n        ldf ffffffb0\n        add\n        ldf ffffffa0\n        add\n        ld8\n        swap\n        st8\n        pushi 0000000000000000\n        pop\n        ldf ffffffa0\n        pushi 0000000000000001\n        add\n        stf ffffffa0\n        pushi 0000000000000000\n        pop\n        jmp LG34\n\nLG35:\n        ldf ffffff80\n        ldf ffffff90\n        add\n        pushi 0000000000000000\n        swap\n        st8\n        pushi 0000000000000000\n        pop\n        ldf ffffff80\n        ldf ffffffe8\n        ldf ffffffd8\n        pushi 0000000000000008\n        mul\n        add\n        st64\n        pushi 0000000000000000\n        pop\n        ldf ffffffd8\n        pushi 0000000000000001\n        add\n        stf ffffffd8\n        pushi 0000000000000000\n        pop\n\nLG29:\n        ldf ffffffb8\n        ldf fffffff0\n        lt\n        jz LG36\n        ldf ffffffb8\n        pushi 0000000000000001\n        add\n        stf ffffffb8\n        pushi 0000000000000000\n        pop\n\nLG36:\n        jmp LG2\n\nLG3:\n        pushi 0000000000000000\n        stf ffffff78\n        pushi 0000000000000000\n        stf ffffff70\n        ldf ffffffd8\n        pushi 0000000000000001\n        add\n        pushi 0000000000000008\n        mul\n        sys 03\n        stf ffffff78\n        pushi 0000000000000000\n        pop\n        ldf ffffffd0\n        pushi 0000000000000001\n        add\n        pushi 0000000000000008\n        mul\n        sys 03\n        stf ffffff70\n        pushi 0000000000000000\n        pop\n        ldf ffffffd8\n        ldf ffffff78\n        st64\n        pushi 0000000000000000\n        pop\n        pushi 0000000000000000\n        stf ffffffb8\n        pushi 0000000000000000\n        pop\n\nLG38:\n        ldf ffffffb8\n        ldf ffffffd8\n        lt\n        jz LG39\n        ldf ffffffe8\n        ldf ffffffb8\n        pushi 0000000000000008\n        mul\n        add\n        ld64\n        ldf ffffff78\n        ldf ffffffb8\n        pushi 0000000000000001\n        add\n        pushi 0000000000000008\n        mul\n        add\n        st64\n        pushi 0000000000000000\n        pop\n        ldf ffffffb8\n        pushi 0000000000000001\n        add\n        stf ffffffb8\n        pushi 0000000000000000\n        pop\n        jmp LG38\n\nLG39:\n        ldf ffffffd0\n        ldf ffffff70\n        st64\n        pushi 0000000000000000\n        pop\n        pushi 0000000000000000\n        stf ffffffb8\n        pushi 0000000000000000\n        pop\n\nLG40:\n        ldf ffffffb8\n        ldf ffffffd0\n        lt\n        jz LG41\n        ldf ffffffe0\n        ldf ffffffb8\n        pushi 0000000000000008\n        mul\n        add\n        ld64\n        ldf ffffff70\n        ldf ffffffb8\n        pushi 0000000000000001\n        add\n        pushi 0000000000000008\n        mul\n        add\n        st64\n        pushi 0000000000000000\n        pop\n        ldf ffffffb8\n        pushi 0000000000000001\n        add\n        stf ffffffb8\n        pushi 0000000000000000\n        pop\n        jmp LG40\n\nLG41:\n        ldf ffffff78\n        pushd __args\n        st64\n        pushi 0000000000000000\n        pop\n        ldf ffffff70\n        pushd __kws\n        st64\n        pushi 0000000000000000\n        pop\n        pushi 0000000000000000\n        stf fffffff8\n        leave fffffff8\n        ret\n        pushi 0000000000000000\n        stf fffffff8\n        leave fffffff8\n        ret\n\n");
+
+    }
+    static void estrcat() {
+        Emit.s("__strcat:\n        enter 00000028\n        pushi 0000000000000000\n        stf fffffff8\n        pushi 0000000000000000\n        stf fffffff0\n        pushi 0000000000000000\n        stf ffffffe8\n        pushi 0000000000000000\n        stf ffffffe0\n        pushi 0000000000000000\n        stf ffffffd8\n        ldf 00000008\n        call __strlen\n        stf fffffff8\n        ldf 00000000\n        call __strlen\n        stf fffffff0\n        ldf fffffff8\n        ldf fffffff0\n        add\n        pushi 0000000000000001\n        add\n        sys 03\n        stf ffffffe8\n        pushi 0000000000000000\n        stf ffffffe0\n\nLS0:\n        ldf ffffffe0\n        ldf fffffff8\n        lt\n        jz LS1\n        ldf ffffffe8\n        ldf ffffffe0\n        add\n        ldf 00000008\n        ldf ffffffe0\n        add\n        ld8\n        swap\n        st8\n        pushi 0000000000000000\n        pop\n        ldf ffffffe0\n        pushi 0000000000000001\n        add\n        stf ffffffe0\n        pushi 0000000000000000\n        pop\n        jmp LS0\n\nLS1:\n        pushi 0000000000000000\n        stf ffffffd8\n\nLS2:\n        ldf ffffffd8\n        ldf fffffff0\n        lt\n        jz LS3\n        ldf ffffffe8\n        ldf fffffff8\n        add\n        ldf ffffffd8\n        add\n        ldf 00000000\n        ldf ffffffd8\n        add\n        ld8\n        swap\n        st8\n        pushi 0000000000000000\n        pop\n        ldf ffffffd8\n        pushi 0000000000000001\n        add\n        stf ffffffd8\n        pushi 0000000000000000\n        pop\n        jmp LS2\n\nLS3:\n        ldf ffffffe8\n        ldf fffffff8\n        add\n        ldf fffffff0\n        add\n        pushi 0000000000000000\n        swap\n        st8\n        pushi 0000000000000000\n        pop\n        ldf ffffffe8\n        stf 00000008\n        leave 00000008\n        ret\n        pushi 0000000000000000\n        stf 00000008\n        leave 00000008\n        ret\n\n");
+    }
+    public static void emit() {
+        Emit.callz("__entry"); Emit.op("halt");
+
+        var i; i = 0;
+        while i < Parser.nf { Parser.efn(Parser.finf + i*88); i = i+1; }
+
+        var ti; ti = 0;
+        while ti < Syms.top_ {
+            if Parser.hasfinit(ti) { if Parser.hasctor(ti) == 0 {
+                Syms.nargs = 0; Parser.moi = ti; Parser.mst = 0; Parser.ro = 0;
+                Emit.i8(10);
+                Emit.slice(*(Syms.ttab+ti*24), *(Syms.ttab+ti*24+8)); Emit.i8(36);
+                Emit.slice(*(Syms.ttab+ti*24), *(Syms.ttab+ti*24+8)); Emit.i8(58); Emit.i8(10);
+                Emit.enter(0);
+                Parser.emit_finits(ti);
+                Emit.pushi(0); Emit.stf(0); Emit.leave(0); Emit.op("ret"); } }
+            ti = ti+1; }
+        Parser.estrcat();
+        Emit.s("\n__strlen:\n        enter 00000008\n        pushi 0000000000000000\n        stf fffffff8\nLs0:\n        ldf 00000000\n        ldf fffffff8\n        add\n        ld8\n        jz Ls1\n        ldf fffffff8\n        pushi 0000000000000001\n        add\n        stf fffffff8\n        jmp Ls0\nLs1:\n        ldf fffffff8\n        stf 0000000000000000\n        leave 0000000000000000\n        ret\n\n__box:\n        enter 00000008\n        pushi 0000000000000008\n        sys 03\n        stf fffffff8\n        ldf 00000000\n        ldf fffffff8\n        st64\n        ldf fffffff8\n        stf 00000000\n        leave 00000000\n        ret\n\n__charstr:\n        enter 00000008\n        pushi 0000000000000002\n        sys 03\n        stf fffffff8\n        ldf 00000000\n        ldf fffffff8\n        st8\n        pushi 0000000000000000\n        ldf fffffff8\n        pushi 0000000000000001\n        add\n        st8\n        ldf fffffff8\n        stf 0000000000000000\n        leave 0000000000000000\n        ret\n\n__argwrap:\n        enter 00000020\n        ldf 00000000\n        stf fffffff8\n        ldf fffffff8\n        ld64\n        stf fffffff0\n        pushi 0000000000000000\n        stf ffffffe8\nLARG0:\n        ldf ffffffe8\n        ldf fffffff0\n        lt\n        jz LARG1\n        pushi 0000000000000008\n        sys 03\n        stf ffffffe0\n        ldf fffffff8\n        ldf ffffffe8\n        pushi 0000000000000001\n        add\n        pushi 0000000000000008\n        mul\n        add\n        ld64\n        ldf ffffffe0\n        st64\n        ldf ffffffe0\n        ldf fffffff8\n        ldf ffffffe8\n        pushi 0000000000000001\n        add\n        pushi 0000000000000008\n        mul\n        add\n        st64\n        ldf ffffffe8\n        pushi 0000000000000001\n        add\n        stf ffffffe8\n        jmp LARG0\nLARG1:\n        pushi 0000000000000000\n        stf 0000000000000000\n        leave 00000000\n        ret\n");
+        if Parser.ma == 2 {
+            var fa; fa = 0; var fi2; fi2 = 0;
+            while fi2 < Parser.fntp { var fq; fq = Parser.fntab + fi2*24;
+                if Str.seq(Lexer.src, *(fq), *(fq+8), "__arginit") { fa = 1; break; }
+                fi2 = fi2+1; }
+            if fa == 0 { Parser.earginit(); }
+        }
+        Emit.i8(10); Emit.s("__entry"); Emit.i8(58); Emit.i8(10);
+        Emit.enter(0);
+        Parser.moi = 0-1; Syms.nargs = 0;
+        var gi; gi = 0;
+        while gi < Syms.gop { var ginit; ginit = *(Syms.gtab+gi*32+24);
+            if ginit { var gty2; gty2 = *(Syms.gtab+gi*32+16);
+                if Ast.k(ginit) == 29 { if ((gty2>>8)&0xFF) == 2 {
+                    Parser.emaplit(ginit, gty2); } else { Parser.eexpr(ginit); } }
+                else { Parser.earg(ginit, gty2); }
+                Emit.pushd(*(Syms.gtab+gi*32), *(Syms.gtab+gi*32+8)); Emit.op("st64"); }
+            gi = gi+1; }
+        if Parser.ma == 2 {
+            Emit.callz("__arginit");
+            Emit.pushdz("__args"); Emit.op("ld64"); Emit.callz("__argwrap");
+            Emit.pushdz("__args"); Emit.op("ld64");
+            Emit.pushdz("__kws"); Emit.op("ld64");
+        }
+        if Parser.moi_m >= 0 {
+            Emit.ins("call ");
+            Emit.slice(*(Syms.ttab+Parser.moi_m*24), *(Syms.ttab+Parser.moi_m*24+8));
+            Emit.i8(36); Emit.s("main"); Emit.i8(10);
+        } else {
+            Emit.callz("main");
+        }
+        Emit.pushi(0); Emit.sys(0); Emit.op("halt");
+        var fd; fd = 1;
+        while fd <= Parser.fnmax { Parser.efndisp(fd); fd = fd+1; }
+        if Parser.slc { Parser.eslice(); }
+        Emit.i8(10); Emit.s(".data"); Emit.i8(10);
+        var g; g = 0;
+        while g < Syms.gop { Emit.slice(*(Syms.gtab+g*32), *(Syms.gtab+g*32+8)); Emit.s(": dq 0"); Emit.i8(10); g = g+1; }
+        var s3; s3 = 0;
+        while s3 < Syms.sop_ {
+            Emit.slice(*(Syms.ttab+*(Syms.stab+s3*32)*24), *(Syms.ttab+*(Syms.stab+s3*32)*24+8));
+            Emit.i8(36);
+            Emit.slice(*(Syms.stab+s3*32+8), *(Syms.stab+s3*32+16));
+            var si2; si2 = *(Syms.sinit+s3*8);
+            if si2 { if *(si2) == 1 { Emit.s(": dq "); Emit.num(Ast.a(si2)); Emit.i8(10); }
+                else { Emit.s(": dq 0"); Emit.i8(10); } }
+            else { Emit.s(": dq 0"); Emit.i8(10); }
+            s3 = s3+1;
+        }
+        Emit.strs();
+        Emit.s("gsz: dq 0"); Emit.i8(10);
+        if Parser.ma == 2 {
+            Emit.s("__inargs: db 69 6E 2E 61 72 67 73 00\n");
+            Emit.s("__args: dq 0\n__kws: dq 0\n");
+        }
+        Emit.flush();
+    }
+}
+
+// ==================== драйвер ====================
+
+type Npp {
+    public static int main() {
+        var src2; var sz0; src2 = fread("in.npp");
+        if src2 == 0 { prn("npp: no in.npp\n"); exit(1); }
+        sz0 = gsz;
+        PRELUDE = "fn __mapget(m,k){var c;var i;c=*(m);i=0;while i<c{if *(m+(i*2+1)*8)==k{return *(m+(i*2+2)*8);}i=i+1;}return 0;}\nfn __mapset(m,k,v){var c;var i;var n;c=*(m);i=0;while i<c{if *(m+(i*2+1)*8)==k{*(m+(i*2+2)*8)=v;return m;}i=i+1;}n=alloc((c*2+3)*8);*(n)=c+1;var j;j=0;while j<c{*(n+(j*2+1)*8)=*(m+(j*2+1)*8);*(n+(j*2+2)*8)=*(m+(j*2+2)*8);j=j+1;}*(n+(c*2+1)*8)=k;*(n+(c*2+2)*8)=v;return n;}\nfn __apush(a,v){var c;var n;var i;c=*(a);n=alloc((c+2)*8);*(n)=c+1;i=0;while i<c{*(n+(i+1)*8)=*(a+(i+1)*8);i=i+1;}*(n+(c+1)*8)=v;return n;}\nfn anew(){var a;a=alloc(8);*(a)=0;return a;}\nfn apush(a,v){return __apush(a,v);}\nfn aget(a,i){return *(a+(i+1)*8);}\nfn aset(a,i,v){*(a+(i+1)*8)=v;return v;}\nfn alen(a){return *(a);}\nfn __ftoa(float f){var buf;buf=alloc(64);var p;p=buf;if f<0.0{stb(p,45);p=p+1;f=0.0-f;}int ip;ip=f;float fr;fr=f-ip;var tmp;tmp=alloc(32);var n;n=0;if ip==0{stb(tmp,48);n=1;}else{while ip>0{stb(tmp+n,48+ip%10);ip=ip/10;n=n+1;}}var i;i=0;while i<n{stb(p,ldb(tmp+n-1-i));p=p+1;i=i+1;}if fr>0.0{stb(p,46);p=p+1;var z;z=0;while z<6{fr=fr*10.0;int d;d=fr;fr=fr-d;stb(p,48+d);p=p+1;z=z+1;}while ldb(p-1)==48{p=p-1;}if ldb(p-1)==46{p=p-1;}}stb(p,0);return buf;}\nfn __itoa(x){var b;b=alloc(24);var i;i=0;var t;if x<0{stb(b,45);i=1;t=0-x;}else{t=x;}var tmp;tmp=alloc(24);var d;d=0;if t==0{stb(tmp,48);d=1;}while t>0{stb(tmp+d,48+t%10);d=d+1;t=t/10;}while d>0{d=d-1;stb(b+i,ldb(tmp+d));i=i+1;}stb(b+i,0);return b;}\n";
+        Imp.init();
+        Imp.scan(src2, 0, sz0);
+        var pl; pl = 0;
+        while ldb(PRELUDE+pl) { stb(Imp.buf+Imp.n+pl, ldb(PRELUDE+pl)); pl = pl+1; }
+        Imp.n = Imp.n + pl;
+        var rg2; rg2 = Imp.rgs + Imp.nr*16; *(rg2) = Imp.n - pl; *(rg2+8) = "<prelude>"; Imp.nr = Imp.nr+1;
+        var srcsz; srcsz = Imp.n;
+        var i2; i2 = 0;
+        while i2 < sz0 { stb(Imp.buf+srcsz+i2, ldb(src2+i2)); i2 = i2+1; }
+        Imp.n = srcsz + sz0;
+        rg2 = Imp.rgs + Imp.nr*16; *(rg2) = srcsz; *(rg2+8) = "in.npp"; Imp.nr = Imp.nr+1;
+        Lexer.init(Imp.buf, Imp.n);
+        Ast.init(); Syms.init(); Emit.init();
+        Parser.finf = alloc(800000); Parser.fntab = alloc(400000);
+        Parser.fntb = alloc(80000); Parser.fnp = 0; Parser.fnmax = 0;
+        Parser.tpos = 0; Parser.nlbl = 0; Parser.nf = 0; Parser.fntp = 0; Parser.ma = 0;
+        Parser.moi_m = 0-1; Parser.moi = 0-1; Parser.dext = 0;
+        Lexer.all();
+        Lexer.indent();
+        while Parser.cur() != 6 {
+            Parser.nl(); if Parser.cur() == 6 { break; }
+            if Parser.isk("import") { Parser.adv();
+                while Parser.cur() != ';' { if Parser.cur() == 9 { break; } if Parser.cur() == 6 { break; } Parser.adv(); }
+                if Parser.cur() == ';' { Parser.adv(); } continue; }
+            if Parser.isk("from") { Parser.adv();
+                while Parser.cur() != ';' { if Parser.cur() == 9 { break; } if Parser.cur() == 6 { break; } Parser.adv(); }
+                if Parser.cur() == ';' { Parser.adv(); } continue; }
+            if Parser.isk("let") { Parser.adv(); Parser.plet(); continue; }
+            if Parser.isk("const") { Parser.adv(); Parser.ptype_();
+                var co; var cl; co = Parser.off(); cl = Parser.len(); Parser.adv();
+                Parser.expect('=');
+                var cex; cex = Parser.expr();
+                var cv; cv = Parser.ceval(cex);
+                Parser.term(); Syms.cget(co,cl,cv); continue; }
+            if Parser.isk("enum") { Parser.adv(); Parser.adv(); Parser.expect('{');
+                var ev; ev = 0;
+                while Parser.cur() != '}' {
+                    if Parser.cur() == 6 { Parser.die("eof in enum"); }
+                    var eo2; var el2; eo2 = Parser.off(); el2 = Parser.len(); Parser.adv();
+                    if Parser.cur() == '=' { Parser.adv(); ev = Parser.nval(Parser.off(), Parser.len()); Parser.adv(); }
+                    Syms.cget(eo2,el2,ev); ev = ev+1;
+                    if Parser.cur() == ',' { Parser.adv(); } else { break; } }
+                Parser.adv(); continue; }
+            if Parser.isk("type") { Parser.ptyped(); continue; }
+            if Parser.isk("struct") { Parser.ptyped(); continue; }
+            if Parser.isk("fn") { Parser.pfn(); continue; }
+            if Parser.isk("public") { Parser.pfn(); continue; }
+            if Parser.isk("private") { Parser.pfn(); continue; }
+            if Parser.isk("static") { Parser.pfn(); continue; }
+            if Parser.isdecl() {
+                var save; save = Parser.tpos;
+                Parser.ptype_(); var gty; gty = Parser.curty;
+                if Parser.cur() == 1 { if Parser.pk() == '(' { Parser.tpos = save; Parser.pfn(); continue; } }
+                if Parser.cur() != 1 { Parser.die("global name expected"); }
+                var go; var gl; go = Parser.off(); gl = Parser.len(); Parser.adv();
+                var gq; gq = Syms.gget(go,gl,gty);
+                if Parser.cur() == '=' { Parser.adv();
+                    *(Syms.gtab+gq*32+24) = Parser.expr(); }
+                Parser.term(); continue; }
+            Parser.adv();
+        }
+        Parser.emit();
+        exit(0);
+    }
+}
+
+

@@ -1,0 +1,15 @@
+// strcat.npp — встроенная строковая конкатенация для n++
+// Генерирует __strcat: .nbt-блок, который npp встраивает в выход
+// когда встречает `+` над двумя string-операндами.
+
+fn __strcat(byte* a, byte* b) {
+    var la = strlen(a);
+    var lb = strlen(b);
+    var out = alloc(la + lb + 1);
+    var i = 0;
+    while (i < la) { stb(out+i, ldb(a+i)); i = i + 1; }
+    var j = 0;
+    while (j < lb) { stb(out+la+j, ldb(b+j)); j = j + 1; }
+    stb(out+la+lb, 0);
+    return out;
+}

@@ -1,0 +1,29 @@
+# build/debug artifacts
+*.off
+*.bak
+*.bak.*
+*.ps1out
+*.log
+out.bin
+
+# os/editor noise
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+
+# scratch
+work/
+work-*/
+
+# pipeline io (fixed cwd names)
+in.n
+in.nit
+in.npp
+in.nbt
+in.nb
+in.nvm
+out.nb
+out.bin
+out.nbt
+outx.nbt

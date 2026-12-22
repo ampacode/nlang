@@ -1,0 +1,81 @@
+// rsa — RSA-2048 PKCS#1 v1.5 подпись для APK v2 (fn-стиль).
+// Ключ НЕ генерируется нами: rsa_n.hex / rsa_d.hex / cert.der
+// / pubkey.der — создаются один раз внешним скриптом.
+// Структура состояния: [0]=n [8]=d [16]=cert [24]=certlen [32]=pubkey [40]=pubklen
+// rsa_sign(st, hash32) → 256 байт подписи (big-endian).
+// Зависимости: bignum.
+
+import bignum;
+
+// DER-префикс DigestInfo для SHA-256 (19 байт + 32 hash)
+fn rsa_derp() {
+    int p = alloc(19);
+    stb(p, 0x30);       stb(p + 1, 0x31);  stb(p + 2, 0x30);
+    stb(p + 3, 0x0d);   stb(p + 4, 0x06);  stb(p + 5, 0x09);
+    stb(p + 6, 0x60);   stb(p + 7, 0x86);  stb(p + 8, 0x48);
+    stb(p + 9, 0x01);   stb(p + 10, 0x65); stb(p + 11, 0x03);
+    stb(p + 12, 0x04);  stb(p + 13, 0x02); stb(p + 14, 0x01);
+    stb(p + 15, 0x05);  stb(p + 16, 0x00); stb(p + 17, 0x04);
+    stb(p + 18, 0x20);
+    return p;
+}
+
+fn rsa_new() {
+    int st = alloc(48);
+    *(st)      = 0; *(st + 8)  = 0;
+    *(st + 16) = 0; *(st + 24) = 0;
+    *(st + 32) = 0; *(st + 40) = 0;
+    return st;
+}
+
+// загрузка ключевого материала из work-файлов → 0 | -1
+fn rsa_load(int st) {
+    int nh = fread("rsa_n.hex");
+    if nh == 0 { print("rsa: no rsa_n.hex\n"); return 0 - 1; }
+    *(st) = bn_from_hex(nh);
+    int dh = fread("rsa_d.hex");
+    if dh == 0 { print("rsa: no rsa_d.hex\n"); return 0 - 1; }
+    *(st + 8) = bn_from_hex(dh);
+    int c = fread("cert.der");
+    if c != 0 { *(st + 16) = c; *(st + 24) = gsz; }
+    int pk = fread("pubkey.der");
+    if pk != 0 { *(st + 32) = pk; *(st + 40) = gsz; }
+    return 0;
+}
+
+// PKCS#1 v1.5: EM = 00 01 FF..FF 00 DER(hash)
+fn rsa_sign(int st, int hash32) {
+    int em = alloc(256);
+    stb(em, 0); stb(em + 1, 1);
+    int i = 2;
+    int derp = rsa_derp();
+    while i < 256 - 19 - 32 - 1 { stb(em + i, 0xFF); i = i + 1; }
+    stb(em + i, 0); i = i + 1;
+    int j = 0;
+    while j < 19 { stb(em + i + j, ldb(derp + j)); j = j + 1; }
+    i = i + 19;
+    j = 0;
+    while j < 32 { stb(em + i + j, ldb(hash32 + j)); j = j + 1; }
+    // em → bignum (u32-лимбы little-endian: 4 байта на лимб)
+    int embn = bn_new(BN_LIMBS);
+    i = 0;
+    while i < 256 {
+        int limb = (255 - i) / 4;
+        int sh = ((255 - i) % 4) * 8;
+        *(embn + 8 + limb * 8) = *(embn + 8 + limb * 8)
+                               + (ldb(em + i) << sh);
+        i = i + 1;
+    }
+    int sig = bn_new(BN_LIMBS);
+    bn_modexp(embn, *(st + 8), *(st), sig);
+    // → 256 байт big-endian
+    int out = alloc(256);
+    i = 0;
+    while i < 256 {
+        int limb = (255 - i) / 4;
+        int sh = ((255 - i) % 4) * 8;
+        stb(out + i, (*(sig + 8 + limb * 8) >> sh) & 255);
+        i = i + 1;
+    }
+    return out;
+}

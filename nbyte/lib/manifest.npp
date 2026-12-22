@@ -1,0 +1,115 @@
+// manifest — сборка бинарного AndroidManifest.xml для NativeActivity
+// APK (fn-стиль). Порядок вызовов ax: attr_name ВСЕ → intern строк →
+// axml_hdr → ax_emit_pool → ax_emit_resmap → события → axml_tail.
+// Атрибут-запись: {ns, name, type, raw, data} × 5 qword; ns=0 → нет.
+// resid — android.R.attr:
+//   name=0x01010003 label=0x01010001 versionCode=0x0101021b
+//   versionName=0x0101021c minSdkVersion=0x0101020c
+//   targetSdkVersion=0x01010270 hasCode=0x0101000c
+//   extractNativeLibs=0x010104ea exported=0x01010010 value=0x01010024
+// Зависимости: buf, axml.
+
+import buf;
+import axml;
+
+// A — текущий attr-буфер (заполняем 5 полей на атрибут)
+fn mattr(int a, int i, int ns, int nm, int ty, int raw, int dt) {
+    *(a + i * 40)      = ns;
+    *(a + i * 40 + 8)  = nm;
+    *(a + i * 40 + 16) = ty;
+    *(a + i * 40 + 24) = raw;
+    *(a + i * 40 + 32) = dt;
+    return 0;
+}
+
+// build_manifest(pkg, label, libname, minsdk, targetsdk) → Buf
+fn build_manifest(int pkg, int label, int libname, int minsdk, int targetsdk) {
+    int x = ax_new();
+
+    int a_name = ax_attr_name(x, "name", 0x01010003);
+    int a_label = ax_attr_name(x, "label", 0x01010001);
+    int a_vcode = ax_attr_name(x, "versionCode", 0x0101021b);
+    int a_vname = ax_attr_name(x, "versionName", 0x0101021c);
+    int a_min = ax_attr_name(x, "minSdkVersion", 0x0101020c);
+    int a_tgt = ax_attr_name(x, "targetSdkVersion", 0x01010270);
+    int a_hascode = ax_attr_name(x, "hasCode", 0x0101000c);
+    int a_extract = ax_attr_name(x, "extractNativeLibs", 0x010104ea);
+    int a_exported = ax_attr_name(x, "exported", 0x01010010);
+    int a_value = ax_attr_name(x, "value", 0x01010024);
+
+    int s_pkg = ax_intern(x, pkg);
+    int s_label = ax_intern(x, label);
+    int s_lib = ax_intern(x, libname);
+    int s_ver = ax_intern(x, "1.0");
+    int s_native = ax_intern(x, "android.app.NativeActivity");
+    int s_libname = ax_intern(x, "android.app.lib_name");
+    int s_main = ax_intern(x, "android.intent.action.MAIN");
+    int s_launch = ax_intern(x, "android.intent.category.LAUNCHER");
+    int s_android = ax_intern(x, "http://schemas.android.com/apk/res/android");
+    int s_ns = ax_intern(x, "android");
+    int s_pack = ax_intern(x, "package");
+    ax_intern(x, "manifest"); ax_intern(x, "uses-sdk");
+    ax_intern(x, "application"); ax_intern(x, "activity");
+    ax_intern(x, "meta-data"); ax_intern(x, "intent-filter");
+    ax_intern(x, "action"); ax_intern(x, "category");
+
+    int b = *(x + 24);
+    axml_hdr(b);
+    ax_emit_pool(x);
+    ax_emit_resmap(x);
+
+    ax_start_ns(x, "android",
+                "http://schemas.android.com/apk/res/android", 1);
+
+    // <manifest package versionCode versionName>
+    int at1 = alloc(3 * 40);
+    mattr(at1, 0, 0,         s_pack,  AX_STR, s_pkg, s_pkg - 1);
+    mattr(at1, 1, s_android, a_vcode, AX_INT, 0,     1);
+    mattr(at1, 2, s_android, a_vname, AX_STR, s_ver, s_ver - 1);
+    ax_start_elem(x, "manifest", at1, 3, 1);
+
+    int at2 = alloc(2 * 40);
+    mattr(at2, 0, s_android, a_min, AX_INT, 0, minsdk);
+    mattr(at2, 1, s_android, a_tgt, AX_INT, 0, targetsdk);
+    ax_start_elem(x, "uses-sdk", at2, 2, 2);
+    ax_end_elem(x, "uses-sdk", 2);
+
+    int at3 = alloc(3 * 40);
+    mattr(at3, 0, s_android, a_label,   AX_STR,  s_label, s_label - 1);
+    mattr(at3, 1, s_android, a_hascode, AX_BOOL, 0, 0);
+    mattr(at3, 2, s_android, a_extract, AX_BOOL, 0, 0);
+    ax_start_elem(x, "application", at3, 3, 3);
+
+    int at4 = alloc(2 * 40);
+    mattr(at4, 0, s_android, a_name,     AX_STR,  s_native, s_native - 1);
+    mattr(at4, 1, s_android, a_exported, AX_BOOL, 0, 1);
+    ax_start_elem(x, "activity", at4, 2, 4);
+
+    int at5 = alloc(2 * 40);
+    mattr(at5, 0, s_android, a_name,  AX_STR, s_libname, s_libname - 1);
+    mattr(at5, 1, s_android, a_value, AX_STR, s_lib,     s_lib - 1);
+    ax_start_elem(x, "meta-data", at5, 2, 5);
+    ax_end_elem(x, "meta-data", 5);
+
+    ax_start_elem(x, "intent-filter", 0, 0, 6);
+
+    int at6 = alloc(40);
+    mattr(at6, 0, s_android, a_name, AX_STR, s_main, s_main - 1);
+    ax_start_elem(x, "action", at6, 1, 7);
+    ax_end_elem(x, "action", 7);
+
+    int at7 = alloc(40);
+    mattr(at7, 0, s_android, a_name, AX_STR, s_launch, s_launch - 1);
+    ax_start_elem(x, "category", at7, 1, 8);
+    ax_end_elem(x, "category", 8);
+
+    ax_end_elem(x, "intent-filter", 9);
+    ax_end_elem(x, "activity", 10);
+    ax_end_elem(x, "application", 11);
+    ax_end_elem(x, "manifest", 12);
+    ax_end_ns(x, "android",
+              "http://schemas.android.com/apk/res/android", 13);
+
+    axml_tail(b);
+    return b;
+}

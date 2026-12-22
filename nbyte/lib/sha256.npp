@@ -1,0 +1,142 @@
+// sha256 — SHA-256 (FIPS 180-4) на n++ для подписи APK (fn-стиль).
+// sha256_new() → state ptr [0]=w(64*8) [8]=h(8*8) [16]=kk(64*8)
+// sha256_hash(st, src, len) → ptr на 32 байта digest.
+// Зависимости: alloc/sys3, stb/ldb.
+
+fn sh_new() {
+    int st = alloc(24);
+    *(st)      = alloc(64 * 8);
+    *(st + 8)  = alloc(8 * 8);
+    *(st + 16) = alloc(64 * 8);
+    int k = *(st + 16);
+    *(k)      = 0x428a2f98; *(k + 8)   = 0x71374491;
+    *(k + 16) = 0xb5c0fbcf; *(k + 24)  = 0xe9b5dba5;
+    *(k + 32) = 0x3956c25b; *(k + 40)  = 0x59f111f1;
+    *(k + 48) = 0x923f82a4; *(k + 56)  = 0xab1c5ed5;
+    *(k + 64) = 0xd807aa98; *(k + 72)  = 0x12835b01;
+    *(k + 80) = 0x243185be; *(k + 88)  = 0x550c7dc3;
+    *(k + 96) = 0x72be5d74; *(k + 104) = 0x80deb1fe;
+    *(k + 112)= 0x9bdc06a7; *(k + 120) = 0xc19bf174;
+    *(k + 128)= 0xe49b69c1; *(k + 136) = 0xefbe4786;
+    *(k + 144)= 0x0fc19dc6; *(k + 152) = 0x240ca1cc;
+    *(k + 160)= 0x2de92c6f; *(k + 168) = 0x4a7484aa;
+    *(k + 176)= 0x5cb0a9dc; *(k + 184) = 0x76f988da;
+    *(k + 192)= 0x983e5152; *(k + 200) = 0xa831c66d;
+    *(k + 208)= 0xb00327c8; *(k + 216) = 0xbf597fc7;
+    *(k + 224)= 0xc6e00bf3; *(k + 232) = 0xd5a79147;
+    *(k + 240)= 0x06ca6351; *(k + 248) = 0x14292967;
+    *(k + 256)= 0x27b70a85; *(k + 264) = 0x2e1b2138;
+    *(k + 272)= 0x4d2c6dfc; *(k + 280) = 0x53380d13;
+    *(k + 288)= 0x650a7354; *(k + 296) = 0x766a0abb;
+    *(k + 304)= 0x81c2c92e; *(k + 312) = 0x92722c85;
+    *(k + 320)= 0xa2bfe8a1; *(k + 328) = 0xa81a664b;
+    *(k + 336)= 0xc24b8b70; *(k + 344) = 0xc76c51a3;
+    *(k + 352)= 0xd192e819; *(k + 360) = 0xd6990624;
+    *(k + 368)= 0xf40e3585; *(k + 376) = 0x106aa070;
+    *(k + 384)= 0x19a4c116; *(k + 392) = 0x1e376c08;
+    *(k + 400)= 0x2748774c; *(k + 408) = 0x34b0bcb5;
+    *(k + 416)= 0x391c0cb3; *(k + 424) = 0x4ed8aa4a;
+    *(k + 432)= 0x5b9cca4f; *(k + 440) = 0x682e6ff3;
+    *(k + 448)= 0x748f82ee; *(k + 456) = 0x78a5636f;
+    *(k + 464)= 0x84c87814; *(k + 472) = 0x8cc70208;
+    *(k + 480)= 0x90befffa; *(k + 488) = 0xa4506ceb;
+    *(k + 496)= 0xbef9a3f7; *(k + 504) = 0xc67178f2;
+    return st;
+}
+
+fn sh_u32(int v) { return v & 0xFFFFFFFF; }
+
+fn sh_rotr(int v, int n) {
+    return sh_u32((v >> n) | (v << (32 - n)));
+}
+
+// один 64-байтный блок
+fn sh_block(int st, int p) {
+    int w = *(st);
+    int h = *(st + 8);
+    int kk = *(st + 16);
+    int i = 0;
+    while i < 16 {
+        int v = (ldb(p + i * 4) << 24) | (ldb(p + i * 4 + 1) << 16)
+              | (ldb(p + i * 4 + 2) << 8) | ldb(p + i * 4 + 3);
+        *(w + i * 8) = sh_u32(v);
+        i = i + 1;
+    }
+    while i < 64 {
+        int s0 = sh_rotr(*(w + (i - 15) * 8), 7)
+               ^ sh_rotr(*(w + (i - 15) * 8), 18)
+               ^ (*(w + (i - 15) * 8) >> 3);
+        int s1 = sh_rotr(*(w + (i - 2) * 8), 17)
+               ^ sh_rotr(*(w + (i - 2) * 8), 19)
+               ^ (*(w + (i - 2) * 8) >> 10);
+        *(w + i * 8) = sh_u32(*(w + (i - 16) * 8) + s0
+                              + *(w + (i - 7) * 8) + s1);
+        i = i + 1;
+    }
+    int a = *(h);      let b = *(h + 8);
+    int c = *(h + 16); let d = *(h + 24);
+    int e = *(h + 32); let f = *(h + 40);
+    int g = *(h + 48); let hh = *(h + 56);
+    i = 0;
+    while i < 64 {
+        int s1 = sh_rotr(e, 6) ^ sh_rotr(e, 11) ^ sh_rotr(e, 25);
+        int ch = (e & f) ^ (sh_u32(~e) & g);
+        int t1 = sh_u32(hh + s1 + ch + *(kk + i * 8) + *(w + i * 8));
+        int s0 = sh_rotr(a, 2) ^ sh_rotr(a, 13) ^ sh_rotr(a, 22);
+        int mj = (a & b) ^ (a & c) ^ (b & c);
+        int t2 = sh_u32(s0 + mj);
+        hh = g; g = f; f = e;
+        e = sh_u32(d + t1);
+        d = c; c = b; b = a;
+        a = sh_u32(t1 + t2);
+        i = i + 1;
+    }
+    *(h)      = sh_u32(*(h) + a);
+    *(h + 8)  = sh_u32(*(h + 8) + b);
+    *(h + 16) = sh_u32(*(h + 16) + c);
+    *(h + 24) = sh_u32(*(h + 24) + d);
+    *(h + 32) = sh_u32(*(h + 32) + e);
+    *(h + 40) = sh_u32(*(h + 40) + f);
+    *(h + 48) = sh_u32(*(h + 48) + g);
+    *(h + 56) = sh_u32(*(h + 56) + hh);
+    return 0;
+}
+
+// hash(src,len) → ptr на 32 байта
+fn sh_hash(int st, int src, int len) {
+    int h = *(st + 8);
+    *(h)      = 0x6a09e667; *(h + 8)  = 0xbb67ae85;
+    *(h + 16) = 0x3c6ef372; *(h + 24) = 0xa54ff53a;
+    *(h + 32) = 0x510e527f; *(h + 40) = 0x9b05688c;
+    *(h + 48) = 0x1f83d9ab; *(h + 56) = 0x5be0cd19;
+    int total = ((len + 8) / 64 + 1) * 64;
+    int msg = alloc(total);
+    int i = 0;
+    while i < len { stb(msg + i, ldb(src + i)); i = i + 1; }
+    stb(msg + len, 0x80);
+    i = len + 1;
+    while i < total { stb(msg + i, 0); i = i + 1; }
+    int bitlen = len * 8;
+    i = 0;
+    while i < 8 {
+        stb(msg + total - 1 - i, bitlen & 255);
+        bitlen = bitlen >> 8;
+        i = i + 1;
+    }
+    i = 0;
+    while i < total {
+        sh_block(st, msg + i);
+        i = i + 64;
+    }
+    int out = alloc(32);
+    i = 0;
+    while i < 8 {
+        int v = *(h + i * 8);
+        stb(out + i * 4, v >> 24);
+        stb(out + i * 4 + 1, (v >> 16) & 255);
+        stb(out + i * 4 + 2, (v >> 8) & 255);
+        stb(out + i * 4 + 3, v & 255);
+        i = i + 1;
+    }
+    return out;
+}

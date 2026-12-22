@@ -1,0 +1,144 @@
+// map.npp — хэш-таблица int→int: открытая адресация, линейный пробинг,
+// tombstones для remove. cap всегда степень двойки.
+// API — java.util.Map-стиль.
+//
+//   let m = new Map()
+//   m.put(k, v)  m.get(k)  m.getOrDefault(k, d)  m.containsKey(k)
+//   m.remove(k)  m.size()  m.isEmpty()  m.clear()  m.keys() -> List
+//
+// Итерация по сырым слотам:  while i < m.cap:
+//   if ldb(m.used+i) == 1:  k = *(m.keys+i*8)
+
+import list
+
+type Map =
+    int cap
+    int len
+    int keys
+    int vals
+    int used      // байты: 0=свободно 1=занято 2=удалено
+
+    let Map _ =
+        cap = 16
+        len = 0
+        keys = alloc(cap * 8)
+        vals = alloc(cap * 8)
+        used = alloc(cap)
+
+    let size _ =
+        len
+
+    let isEmpty _ =
+        len == 0
+
+    // slot для k: совпавший, первый tombstone/free, или 0-1 при полном столе
+    let probe _ k =
+        let s = ((k * 11400714819323198485) >> 32) & (cap - 1)
+        let free1 = 0 - 1
+        let n = 0
+        while n < cap
+            let u = ldb(used + s)
+            if u == 0
+                if free1 < 0
+                    free1 = s
+                return free1
+            if u == 1
+                if *(keys + s * 8) == k
+                    return s
+            else
+                if free1 < 0
+                    free1 = s
+            s = (s + 1) & (cap - 1)
+            n = n + 1
+        if free1 < 0
+            return 0 - 1
+        return free1
+
+    let containsKey _ k =
+        let s = this.probe(k)
+        if s >= 0
+            if ldb(used + s) == 1
+                if *(keys + s * 8) == k
+                    return 1
+        return 0
+
+    let get _ k =
+        let s = this.probe(k)
+        if s >= 0
+            if ldb(used + s) == 1
+                if *(keys + s * 8) == k
+                    return *(vals + s * 8)
+        return 0
+
+    let getOrDefault _ k d =
+        let s = this.probe(k)
+        if s >= 0
+            if ldb(used + s) == 1
+                if *(keys + s * 8) == k
+                    return *(vals + s * 8)
+        return d
+
+    let rawset _ k v =
+        let s = this.probe(k)
+        stb(used + s, 1)
+        *(keys + s * 8) = k
+        *(vals + s * 8) = v
+        len = len + 1
+
+    let grow2 _ =
+        let oc = cap
+        let ok = keys
+        let ov = vals
+        let ou = used
+        cap = cap * 2
+        keys = alloc(cap * 8)
+        vals = alloc(cap * 8)
+        used = alloc(cap)
+        len = 0
+        let i = 0
+        while i < oc
+            if ldb(ou + i) == 1
+                this.rawset(*(ok + i * 8), *(ov + i * 8))
+            i = i + 1
+
+    let put _ k v =
+        let s = this.probe(k)
+        if s < 0
+            this.grow2()
+            s = this.probe(k)
+        else
+            if len + 1 > cap - cap / 4
+                this.grow2()
+                s = this.probe(k)
+        if ldb(used + s) != 1
+            stb(used + s, 1)
+            *(keys + s * 8) = k
+            len = len + 1
+        *(vals + s * 8) = v
+
+    let remove _ k =
+        let s = this.probe(k)
+        if s >= 0
+            if ldb(used + s) == 1
+                if *(keys + s * 8) == k
+                    stb(used + s, 2)
+                    len = len - 1
+                    return 1
+        return 0
+
+    let clear _ =
+        len = 0
+        let i = 0
+        while i < cap
+            stb(used + i, 0)
+            i = i + 1
+
+    // keys() -> List: все живые ключи (порядок слотов, не вставки)
+    let keys _ -> List =
+        let r = new List()
+        let i = 0
+        while i < cap
+            if ldb(used + i) == 1
+                r.add(*(keys + i * 8))
+            i = i + 1
+        return r

@@ -1,0 +1,404 @@
+// nelf.nvm — .nb -> x86_64 linux ELF executable (linux userland, без VM)
+// вход:  in.nb  (hex-текст, формат asm.nb)
+// выход: out.elf — статический ET_EXEC, entry=0x400078
+// layout файла:
+//   0x0000 ehdr(64) phdr(56)
+//   0x0078 пролог: mov rdi,KOPSTK; mov rsp,KCS
+//          гость-код (та же стековая трансляция, что у VM)
+//          sys-стабы (гость-ABI -> linux syscall)
+//   al16   .data (dsz из .nb)
+//   al16   sys_tab 32*8
+//          rdata: g_heapp tspec pathbuf itobuf
+//   filesz ... BSS: heap[64M] opstk[4M] callstk[1M]
+// sys N -> mov eax,N; call [sys_tab+N*8]
+// opstk: rdi=TOS, рост вниз; r13=frame; rsp=callstk(bss).
+// ABI v0:
+//   0 exit(code)   1 print(ptr,len)   2 pint(v)      3 alloc(n)->p
+//   4 fwrite(path,ptr,len)            5 fread(path)->[ptr,size]
+//   6-10 bad (net позже)              11 nsleep(ms)  12 ntime()->ms
+//   13 fappend(path,ptr,len)          14-15 bad
+//   16 lsc(n,a1..a6)->r   raw syscall
+//   17 open(path,flags)->fd           18 read(fd,buf,max)->n
+//   19 write(fd,buf,len)->n           20 ioctl(fd,req,arg)->r
+//   21 mmap(a,l,p,f,fd,off)->p        22 poll(fds,nfds,ms)->n
+
+var KBASE;                 // 0x400000
+var HEAP; var OPS; var CST; // bss-размеры
+
+var gsz;                   // размер последнего fread
+var src; var send;         // декодированный .nb буфер
+var cb; var ce; var csz; var dsz;   // code base/end/size, data size
+var map;                   // src_off -> emit pos
+var ob;                    // out буфер
+var op_;                   // позиция записи
+var ip_; var opc_;
+
+var jf_; var nj_;          // jfix: {pos, tpos}
+var df_; var nd_;          // dfix: {pos, srcoff}
+var sf_; var ns_;          // sfix: {pos} — call [sys_tab+rax*8]
+var cf_; var nc_;          // cfix: {pos, srcoff} — адреса кода
+
+var obt;                   // blob-байты опкодов
+var otb_p;
+var ot_k[256]; var ot_o[256]; var ot_l[256];
+
+// метки и фиксапы стабов (позиция в потоке)
+// id: 1=g_heapp 2=tspec 3=itobuf_end 4=heap(bss) 5=kopstk 6=kcs 7=pathbuf
+//     8=fr_fail 9=pn_loop 10=pn_nosign 11=fr_hp
+var lb_n[64]; var lb_p[64]; var nlb_;
+var fx_p[256]; var fx_l[256]; var fx_k[256]; var nfx_;  // kind: 1=imm64va 2=rel8 3=imm32va
+var sta[32];               // sys_tab[N] -> emit pos стаба (0=bad)
+var badpos;
+var filesz;
+
+fn hv(c){ if c>='a' { return c-87; } if c>='A' { return c-55; } return c-'0'; }
+
+// число из строки: десятичное или 0x; курсор pn_p продвигается
+var pn_p;
+fn pnum(){ var v; var c; v=0;
+    while ldb(pn_p)==' ' { pn_p=pn_p+1; }
+    c=ldb(pn_p);
+    if c=='0' { if ldb(pn_p+1)=='x' { pn_p=pn_p+2;
+        while 1 { c=ldb(pn_p); if c==0 { break; }
+            if c<=' ' { break; } v=v*16+hv(c); pn_p=pn_p+1; }
+        return v; } }
+    while 1 { c=ldb(pn_p); if c<'0' { break; } if c>'9' { break; }
+        v=v*10+c-'0'; pn_p=pn_p+1; }
+    return v;
+}
+
+// декод hex-строки p в obt; возврат длины
+fn blob(p){ var n; var c; var v;
+    n=0;
+    while 1 { c=ldb(p); if c==0 { return n; }
+        p=p+1; if c==' ' { continue; }
+        v=hv(c)*16+hv(ldb(p)); p=p+1;
+        stb(obt+otb_p,v); otb_p=otb_p+1; n=n+1;
+    }
+}
+fn odef(op,k,p){ ot_k[op]=k; ot_o[op]=otb_p; ot_l[op]=blob(p); }
+
+fn m8(v){ stb(ob+op_,v&255); op_=op_+1; }
+fn m32(v){ std(ob+op_,v); op_=op_+4; }
+fn m64(v){ var i; i=0; while i<8 { stb(ob+op_+i,(v>>(i*8))&255); i=i+1; } op_=op_+8; }
+fn mw(p,l){ var i; i=0; while i<l { stb(ob+op_+i,ldb(p+i)); i=i+1; } op_=op_+l; }
+fn poke64(p,v){ var i; i=0; while i<8 { stb(p+i,(v>>(i*8))&255); i=i+1; } }
+
+fn jfix(tp){ jf_[nj_*2]=op_; jf_[nj_*2+1]=tp; nj_=nj_+1; }
+fn dfix(so){ df_[nd_*2]=op_; df_[nd_*2+1]=so; nd_=nd_+1; }
+fn sfix(){ sf_[ns_]=op_; ns_=ns_+1; }
+fn cfix(so){ cf_[nc_*2]=op_; cf_[nc_*2+1]=so; nc_=nc_+1; }
+
+// hex-строка -> ob (для стабов)
+fn hs(p){ var v; var c;
+    while 1 { c=ldb(p); if c==0 { return; }
+        p=p+1; if c==' ' { continue; }
+        v=hv(c)*16+hv(ldb(p)); p=p+1; m8(v); }
+}
+fn lab(n){ lb_n[nlb_]=n; lb_p[nlb_]=op_; nlb_=nlb_+1; }
+fn fx64(n){ fx_p[nfx_]=op_; fx_l[nfx_]=n; fx_k[nfx_]=1; nfx_=nfx_+1; m64(0); }
+fn fx32(n){ fx_p[nfx_]=op_; fx_l[nfx_]=n; fx_k[nfx_]=3; nfx_=nfx_+1; m32(0); }
+fn fx8(n){ fx_p[nfx_]=op_; fx_l[nfx_]=n; fx_k[nfx_]=2; nfx_=nfx_+1; m8(0); }
+fn labpos(n){ var i; i=0; while i<nlb_ { if lb_n[i]==n { return lb_p[i]; } i=i+1; } return 0-1; }
+
+fn mktab(){
+    obt=alloc(8192); otb_p=0;
+    // kind 0 — фиксированные куски
+    odef(4,0,"48 83 C7 08");                                        // pop
+    odef(5,0,"48 8B 07 48 83 EF 08 48 89 07");                      // dup
+    odef(6,0,"48 8B 07 48 8B 4F 08 48 89 0F 48 89 47 08");          // swap
+    odef(7,0,"48 8B 47 08 48 83 EF 08 48 89 07");                   // over
+    odef(0x10,0,"48 8B 17 48 8B 47 08 48 83 C7 10 48 01 D0 48 83 EF 08 48 89 07"); // add
+    odef(0x11,0,"48 8B 17 48 8B 47 08 48 83 C7 10 48 29 D0 48 83 EF 08 48 89 07"); // sub
+    odef(0x12,0,"48 8B 17 48 8B 47 08 48 83 C7 10 48 0F AF C2 48 83 EF 08 48 89 07"); // mul
+    odef(0x13,0,"48 8B 17 48 8B 47 08 48 83 C7 10 48 89 D1 48 99 48 F7 F9 48 83 EF 08 48 89 07"); // div
+    odef(0x14,0,"48 8B 17 48 8B 47 08 48 83 C7 10 48 89 D1 48 99 48 F7 F9 48 83 EF 08 48 89 17"); // mod
+    odef(0x15,0,"48 8B 07 48 F7 D8 48 89 07");                      // neg
+    odef(0x16,0,"48 8B 17 48 8B 47 08 48 83 C7 10 48 21 D0 48 83 EF 08 48 89 07"); // and
+    odef(0x17,0,"48 8B 17 48 8B 47 08 48 83 C7 10 48 09 D0 48 83 EF 08 48 89 07"); // or
+    odef(0x18,0,"48 8B 17 48 8B 47 08 48 83 C7 10 48 31 D0 48 83 EF 08 48 89 07"); // xor
+    odef(0x19,0,"48 8B 07 48 F7 D0 48 89 07");                      // not
+    odef(0x1A,0,"48 8B 17 48 8B 47 08 48 83 C7 10 48 39 D0 0F 94 C0 48 0F B6 C0 48 83 EF 08 48 89 07"); // eq
+    odef(0x1B,0,"48 8B 17 48 8B 47 08 48 83 C7 10 48 39 D0 0F 95 C0 48 0F B6 C0 48 83 EF 08 48 89 07"); // ne
+    odef(0x1C,0,"48 8B 17 48 8B 47 08 48 83 C7 10 48 39 D0 0F 9C C0 48 0F B6 C0 48 83 EF 08 48 89 07"); // lt
+    odef(0x1D,0,"48 8B 17 48 8B 47 08 48 83 C7 10 48 39 D0 0F 9E C0 48 0F B6 C0 48 83 EF 08 48 89 07"); // le
+    odef(0x1E,0,"48 8B 17 48 8B 47 08 48 83 C7 10 48 39 D0 0F 9F C0 48 0F B6 C0 48 83 EF 08 48 89 07"); // gt
+    odef(0x1F,0,"48 8B 17 48 8B 47 08 48 83 C7 10 48 39 D0 0F 9D C0 48 0F B6 C0 48 83 EF 08 48 89 07"); // ge
+    odef(0x20,4,"E9");                                            // jmp
+    odef(0x21,4,"48 8B 07 48 83 C7 08 48 85 C0 0F 84");             // jz
+    odef(0x22,4,"48 8B 07 48 83 C7 08 48 85 C0 0F 85");             // jnz
+    odef(0x23,4,"E8");                                            // call
+    odef(0x24,0,"C3");                                            // ret
+    odef(0x28,0,"48 8B 07 0F B6 08 48 89 0F");                      // ld8
+    odef(0x29,0,"48 8B 07 48 8B 08 48 89 0F");                      // ld64
+    odef(0x2A,0,"48 8B 07 48 8B 57 08 88 10 48 83 C7 10");          // st8
+    odef(0x2B,0,"48 8B 07 48 8B 57 08 48 89 10 48 83 C7 10");       // st64
+    odef(0x2C,0,"48 8B 07 8B 08 48 89 0F");                         // ld32
+    odef(0x2D,0,"48 8B 07 48 8B 57 08 89 10 48 83 C7 10");          // st32
+    odef(0x2E,0,"48 8B 07 0F B7 08 48 89 0F");                      // ld16
+    odef(0x2F,0,"48 8B 07 48 8B 57 08 66 89 10 48 83 C7 10");       // st16
+    odef(0x31,0,"48 8B 0F 48 8B 47 08 48 83 C7 10 48 D3 E0 48 83 EF 08 48 89 07"); // shl
+    odef(0x32,0,"48 8B 0F 48 8B 47 08 48 83 C7 10 48 D3 E8 48 83 EF 08 48 89 07"); // shr
+    // fp: f64-биты в qword-слотах, SSE2 scalar double
+    odef(0x50,0,"48 8B 47 08 48 8B 17 66 48 0F 6E C0 66 48 0F 6E CA F2 0F 58 C1 66 48 0F 7E C0 48 83 C7 08 48 89 07"); // fadd
+    odef(0x51,0,"48 8B 47 08 48 8B 17 66 48 0F 6E C0 66 48 0F 6E CA F2 0F 5C C1 66 48 0F 7E C0 48 83 C7 08 48 89 07"); // fsub
+    odef(0x52,0,"48 8B 47 08 48 8B 17 66 48 0F 6E C0 66 48 0F 6E CA F2 0F 59 C1 66 48 0F 7E C0 48 83 C7 08 48 89 07"); // fmul
+    odef(0x53,0,"48 8B 47 08 48 8B 17 66 48 0F 6E C0 66 48 0F 6E CA F2 0F 5E C1 66 48 0F 7E C0 48 83 C7 08 48 89 07"); // fdiv
+    odef(0x54,0,"48 8B 47 08 48 8B 17 66 48 0F 6E C0 66 48 0F 6E CA 66 0F 2E C1 0F 94 C0 0F 9B C1 20 C8 48 0F B6 C0 48 83 C7 08 48 89 07"); // feq
+    odef(0x55,0,"48 8B 47 08 48 8B 17 66 48 0F 6E C0 66 48 0F 6E CA 66 0F 2E C1 0F 95 C0 0F 9B C1 08 C8 48 0F B6 C0 48 83 C7 08 48 89 07"); // fne
+    odef(0x56,0,"48 8B 47 08 48 8B 17 66 48 0F 6E C0 66 48 0F 6E CA 66 0F 2E C1 0F 92 C0 0F 9B C1 20 C8 48 0F B6 C0 48 83 C7 08 48 89 07"); // flt
+    odef(0x57,0,"48 8B 47 08 48 8B 17 66 48 0F 6E C0 66 48 0F 6E CA 66 0F 2E C1 0F 96 C0 0F 9B C1 20 C8 48 0F B6 C0 48 83 C7 08 48 89 07"); // fle
+    odef(0x58,0,"48 8B 47 08 48 8B 17 66 48 0F 6E C0 66 48 0F 6E CA 66 0F 2E C1 0F 97 C0 0F 9B C1 20 C8 48 0F B6 C0 48 83 C7 08 48 89 07"); // fgt
+    odef(0x59,0,"48 8B 47 08 48 8B 17 66 48 0F 6E C0 66 48 0F 6E CA 66 0F 2E C1 0F 93 C0 0F 9B C1 20 C8 48 0F B6 C0 48 83 C7 08 48 89 07"); // fge
+    odef(0x5A,0,"48 8B 07 F2 48 0F 2A C0 66 48 0F 7E C0 48 89 07");                // i2f
+    odef(0x5B,0,"48 8B 07 66 48 0F 6E C0 F2 48 0F 2C C0 48 89 07");                // f2i
+    // kind A/B/C/D — голова + imm32 (+хвост)
+    odef(0x33,10,"41 55 49 89 FD 48 81 EF");                        // enter
+    odef(0x34,11,"49 8B 85");                                       // ldf -> push [r13+i]
+    odef(0x35,12,"48 8B 07 49 89 85");                              // stf
+    odef(0x36,13,"49 8D BD");                                       // leave
+    odef(0x37,11,"49 8D 85");                                       // lea -> push r13+i
+    // операндные
+    odef(1,8,"48 B8");                                              // pushi imm64
+    odef(2,2,"48 B8");                                              // pushb imm8->imm64
+    odef(3,3,"48 B8");                                              // pushd u32->abs64
+    odef(0x38,15,"48 B8");                                          // pusha u32->code abs64
+    odef(0x30,7,"90");                                              // sys u8
+    odef(0,9,"90");                                                 // halt -> exit(0)
+    odef(0x49,14,"CD");                                             // int imm8
+    // аппаратные (ядро) — фиксированные куски; в юзерлэнде не вызывать
+    odef(0x40,0,"48 8B 07 48 8B 57 08 EE 48 83 C7 10");             // outb
+    odef(0x41,0,"48 8B 07 48 8B 57 08 EF 48 83 C7 10");             // outd
+    odef(0x4B,0,"48 8B 07 48 8B 57 08 66 EF 48 83 C7 10");          // outw
+    odef(0x42,0,"48 8B 17 31 C0 EC 48 89 07");                      // inb
+    odef(0x43,0,"48 8B 17 ED 48 89 07");                            // ind
+    odef(0x44,0,"FA");                                              // cli
+    odef(0x45,0,"FB");                                              // sti
+    odef(0x46,0,"F4");                                              // hlt
+    odef(0x47,0,"48 8B 07 0F 01 18 48 83 C7 08");                   // lidt
+    odef(0x48,0,"48 8B 07 0F 01 10 48 83 C7 08");                   // lgdt
+    odef(0x4A,0,"48 CF");                                           // iretq
+}
+
+fn emit_suffix(){ // push rax: sub rdi,8; mov [rdi],rax
+    m8(0x48); m8(0x83); m8(0xEF); m8(0x08); m8(0x48); m8(0x89); m8(0x07);
+}
+fn emit_pop1(){ // add rdi,8
+    m8(0x48); m8(0x83); m8(0xC7); m8(0x08);
+}
+
+// ============ sys-стабы гость-ABI ============
+fn emit_stubs(){
+    // S0 exit(code): edi=[rdi]; eax=60; syscall
+    sta[0]=op_;
+    hs("48 8B 3F B8 3C 00 00 00 0F 05");
+    // S1 print(ptr,len): write(1,[rdi+8],[rdi]); rdi+=16
+    sta[1]=op_;
+    hs("48 89 FB 48 8B 73 08 48 8B 13 BF 01 00 00 00 B8 01 00 00 00 0F 05 48 8D 7B 10 C3");
+    // S2 pint(v): itoa -> write(1); rdi+=8
+    sta[2]=op_;
+    hs("48 89 FB 48 8B 07 45 31 C0 48 85 C0 79 09 48 F7 D8 41 B8 01 00 00 00");
+    hs("48 B9"); fx64(3);                       // movabs rcx,itobuf_end
+    hs("49 BA"); m64(10);                       // movabs r10,10
+    lab(9);                                     // pn_loop
+    hs("31 D2 49 F7 F2 48 83 C2 30 48 FF C9 88 11 48 85 C0");
+    m8(0x75); fx8(9);                           // jnz pn_loop
+    hs("45 85 C0");
+    m8(0x74); fx8(10);                          // jz pn_nosign
+    hs("48 FF C9 C6 01 2D");
+    lab(10);                                    // pn_nosign
+    hs("48 BA"); fx64(3);                       // movabs rdx,itobuf_end
+    hs("48 29 CA 48 89 CE BF 01 00 00 00 B8 01 00 00 00 0F 05 48 8D 7B 08 C3");
+    // S3 alloc(n)->p: bump g_heapp
+    sta[3]=op_;
+    hs("48 89 FB 48 8B 03 48 83 C0 0F 48 83 E0 F0");
+    hs("48 B9"); fx64(1);                       // movabs rcx,&g_heapp
+    hs("4C 8B 01 4D 85 C0 75 0A");
+    hs("49 B8"); fx64(4);                       // movabs r8,heap
+    hs("4C 89 C2 49 01 C0 4C 89 01 48 89 13 48 89 DF C3");
+    // S4 fwrite(path,ptr,len): open/wr/close; rdi+=24
+    sta[4]=op_;
+    hs("48 89 FB 48 8B 7B 10 BE 41 02 00 00 BA A4 01 00 00 B8 02 00 00 00 0F 05");
+    hs("48 8B 73 08 48 8B 13 48 89 C7 B8 01 00 00 00 0F 05 B8 03 00 00 00 0F 05 48 8D 7B 18 C3");
+    // S5 fread(path)->[ptr,size]: open/lseek/alloc/read/close
+    sta[5]=op_;
+    hs("48 89 FB 48 8B 3B 31 F6 31 D2 B8 02 00 00 00 0F 05 48 85 C0");
+    m8(0x7C); fx8(8);                           // js fr_fail
+    hs("49 89 C6 48 89 C7 31 F6 BA 02 00 00 00 B8 08 00 00 00 0F 05");
+    hs("49 89 C7 4C 89 F7 31 F6 31 D2 B8 08 00 00 00 0F 05");
+    hs("48 B9"); fx64(1);                       // movabs rcx,&g_heapp
+    hs("4C 8B 09 4D 85 C9 75 0A");
+    hs("49 B9"); fx64(4);                       // movabs r9,heap
+    lab(11);                                    // fr_hp
+    hs("4C 89 F8 48 83 C0 18 4C 01 C8 48 89 01");
+    hs("4C 89 F7 4C 89 CE 4C 89 FA 31 C0 0F 05");
+    hs("4C 89 F7 B8 03 00 00 00 0F 05");
+    hs("48 8D 7B F8 4C 89 4F 08 4C 89 3F C3");
+    lab(8);                                     // fr_fail: [0,0]
+    hs("48 8D 7B F8 31 C0 48 89 47 08 48 89 07 C3");
+    // S11 nsleep(ms): nanosleep; raw-sys конвенция: результат в слоте аргумента
+    sta[11]=op_;
+    hs("48 89 FB 48 8B 03 B9 E8 03 00 00 31 D2 48 F7 F1 48 69 D2 40 42 0F 00");
+    hs("48 B9"); fx64(2);                       // movabs rcx,&tspec
+    hs("48 89 01 48 89 51 08 48 89 CF 31 F6 B8 23 00 00 00 0F 05");
+    hs("48 C7 03 00 00 00 00 48 89 DF C3");     // [TOS]=0; rdi=TOS; ret
+    // S12 ntime()->ms: clock_gettime(MONOTONIC)
+    sta[12]=op_;
+    hs("48 89 FB BF 01 00 00 00");
+    hs("48 BE"); fx64(2);                       // movabs rsi,&tspec
+    hs("B8 E4 00 00 00 0F 05");
+    hs("48 B9"); fx64(2);                       // movabs rcx,&tspec
+    hs("48 8B 01 48 69 C0 E8 03 00 00 49 89 C0 48 8B 41 08 B9 40 42 0F 00 31 D2 48 F7 F1");
+    hs("49 01 C0 48 8D 7B F8 4C 89 07 C3");
+    // S13 fappend(path,ptr,len): O_WRONLY|CREAT|APPEND=0x441; результат 0 в TOS
+    sta[13]=op_;
+    hs("48 89 FB 48 8B 7B 10 BE 41 04 00 00 BA A4 01 00 00 B8 02 00 00 00 0F 05");
+    hs("48 8B 73 08 48 8B 13 48 89 C7 B8 01 00 00 00 0F 05 B8 03 00 00 00 0F 05");
+    hs("48 8D 7B 10 48 C7 07 00 00 00 00 C3");
+    // S16 lsc(n,a1..a6)->r: raw syscall; результат в слоте n
+    sta[16]=op_;
+    hs("48 89 FB 48 8B 43 30 48 8B 7B 28 48 8B 73 20 48 8B 53 18");
+    hs("4C 8B 53 10 4C 8B 43 08 4C 8B 0B 0F 05 48 8D 7B 30 48 89 07 C3");
+    // S17 open(path,flags)->fd: результат в слоте flags
+    sta[17]=op_;
+    hs("48 89 FB 48 8B 7B 08 48 8B 33 31 D2 B8 02 00 00 00 0F 05");
+    hs("48 8D 7B 08 48 89 07 C3");
+    // S18 read(fd,buf,max)->n: результат в слоте fd
+    sta[18]=op_;
+    hs("48 89 FB 48 8B 7B 10 48 8B 73 08 48 8B 13 31 C0 0F 05");
+    hs("48 8D 7B 10 48 89 07 C3");
+    // S19 write(fd,buf,len)->n: результат в слоте fd
+    sta[19]=op_;
+    hs("48 89 FB 48 8B 7B 10 48 8B 73 08 48 8B 13 B8 01 00 00 00 0F 05");
+    hs("48 8D 7B 10 48 89 07 C3");
+    // S20 ioctl(fd,req,arg)->r: результат в слоте fd
+    sta[20]=op_;
+    hs("48 89 FB 48 8B 7B 10 48 8B 73 08 48 8B 13 B8 10 00 00 00 0F 05");
+    hs("48 8D 7B 10 48 89 07 C3");
+    // S21 mmap(addr,len,prot,flags,fd,off)->p: результат в слоте addr
+    sta[21]=op_;
+    hs("48 89 FB 48 8B 7B 28 48 8B 73 20 48 8B 53 18 4C 8B 53 10 4C 8B 43 08 4C 8B 0B");
+    hs("B8 09 00 00 00 0F 05 48 8D 7B 28 48 89 07 C3");
+    // S22 poll(fds,nfds,ms)->n: результат в слоте fds
+    sta[22]=op_;
+    hs("48 89 FB 48 8B 7B 10 48 8B 73 08 48 8B 13 B8 07 00 00 00 0F 05");
+    hs("48 8D 7B 10 48 89 07 C3");
+    // bad: exit(4)
+    badpos=op_;
+    hs("BF 04 00 00 00 B8 3C 00 00 00 0F 05");
+}
+
+fn main(){ var i; var v; var tp; var pos; var doff; var toff; var lp; var va;
+    KBASE=0x400000;
+    HEAP=67108864; OPS=4194304; CST=1048576;    // 64M/4M/1M bss
+    src=fread("in.nb"); send=src+gsz;
+    ob=alloc(8000000);
+    map=alloc(1600000);
+    jf_=alloc(80000); df_=alloc(80000); sf_=alloc(80000); cf_=alloc(80000);
+    nj_=0; nd_=0; ns_=0; nc_=0; op_=0; nlb_=0; nfx_=0;
+    i=0; while i<32 { sta[i]=0; i=i+1; }
+    // декод hex-текста -> бинарь (на месте)
+    var sp; var dp; var c; var v2;
+    sp=src; dp=src;
+    while sp<send {
+        c=ldb(sp); sp=sp+1;
+        if c==';' { while sp<send { if ldb(sp)==10 { break; } sp=sp+1; } continue; }
+        if c<=' ' { continue; }
+        v=hv(c)*16+hv(ldb(sp)); sp=sp+1;
+        stb(dp,v); dp=dp+1;
+    }
+    send=dp;
+    if ldb(src)!=0x4E { exit(5); }
+    if ldb(src+1)!=0x42 { exit(5); }
+    if ldb(src+2)!=1 { exit(5); }
+    csz=ldd(src+4); dsz=ldd(src+8);
+    cb=src+12; ce=cb+csz;
+    prn("csz="); pint(csz); prn(" dsz="); pint(dsz); prn("\n");
+    mktab();
+    // ==== ehdr (64) ====
+    m8(0x7F); m8(0x45); m8(0x4C); m8(0x46);
+    m8(2); m8(1); m8(1); m8(0); m64(0);
+    m8(2); m8(0);                          // ET_EXEC
+    m8(0x3E); m8(0);                       // EM_X86_64
+    m32(1);                                // version
+    m64(KBASE+0x78);                       // entry
+    m64(64);                               // phoff
+    m64(0);                                // shoff
+    m32(0);                                // flags
+    m8(64); m8(0);                         // ehsize
+    m8(56); m8(0);                         // phentsize
+    m8(1); m8(0);                          // phnum
+    m8(0); m8(0); m8(0); m8(0); m8(0); m8(0);
+    // ==== phdr (56) ====
+    m32(1);                                // PT_LOAD
+    m32(7);                                // RWX
+    m64(0);                                // offset
+    m64(KBASE);                            // vaddr
+    m64(KBASE);                            // paddr
+    m64(0);                                // filesz (patch 0x60)
+    m64(0);                                // memsz  (patch 0x68)
+    m64(0x1000);                           // align
+    // ==== пролог @0x78: mov rdi,KOPSTK; mov rsp,KCS ====
+    m8(0x48); m8(0xC7); m8(0xC7); fx32(5);
+    m8(0x48); m8(0xC7); m8(0xC4); fx32(6);
+    // ==== трансляция ====
+    ip_=cb;
+    while ip_<ce {
+        map[ip_-cb]=op_;
+        opc_=ldb(ip_); ip_=ip_+1;
+        if ot_k[opc_]==0 { mw(obt+ot_o[opc_], ot_l[opc_]); continue; }
+        if ot_k[opc_]==8 { mw(obt+ot_o[opc_], ot_l[opc_]); v=0; i=0; while i<8 { v=v+(ldb(ip_+i)<<(i*8)); i=i+1; } m64(v); ip_=ip_+8; emit_suffix(); continue; }
+        if ot_k[opc_]==2 { mw(obt+ot_o[opc_], ot_l[opc_]); v=ldb(ip_); if v>127 { v=v-256; } m64(v); ip_=ip_+1; emit_suffix(); continue; }
+        if ot_k[opc_]==3 { mw(obt+ot_o[opc_], ot_l[opc_]); v=ldd(ip_); dfix(v); m64(0); ip_=ip_+4; emit_suffix(); continue; }
+        if ot_k[opc_]==4 { mw(obt+ot_o[opc_], ot_l[opc_]); v=ldd(ip_); if v>2147483647 { v=v-4294967296; } tp=ip_+4+v-cb; jfix(tp); m32(0); ip_=ip_+4; continue; }
+        if ot_k[opc_]==7 { v=ldb(ip_); m8(0xB8); m32(v); m8(0xFF); m8(0x14); m8(0xC5); sfix(); m32(0); ip_=ip_+1; continue; }
+        if ot_k[opc_]==9 { hs("31 FF B8 3C 00 00 00 0F 05"); continue; }   // halt -> exit(0)
+        if ot_k[opc_]==10 { mw(obt+ot_o[opc_], ot_l[opc_]); v=ldd(ip_); m32(v); ip_=ip_+4; continue; }
+        if ot_k[opc_]==11 { mw(obt+ot_o[opc_], ot_l[opc_]); v=ldd(ip_); m32(v); ip_=ip_+4; emit_suffix(); continue; }
+        if ot_k[opc_]==12 { mw(obt+ot_o[opc_], ot_l[opc_]); v=ldd(ip_); m32(v); ip_=ip_+4; emit_pop1(); continue; }
+        if ot_k[opc_]==13 { mw(obt+ot_o[opc_], ot_l[opc_]); v=ldd(ip_); m32(v); ip_=ip_+4; m8(0x41); m8(0x5D); continue; }
+        if ot_k[opc_]==14 { v=ldb(ip_); m8(0xCD); m8(v); ip_=ip_+1; continue; }
+        if ot_k[opc_]==15 { mw(obt+ot_o[opc_], ot_l[opc_]); v=ldd(ip_); cfix(v); m64(0); ip_=ip_+4; emit_suffix(); continue; }
+        prn("op="); pint(opc_); prn(" ip="); pint(ip_-cb); prn("\n"); exit(6);
+    }
+    prn("emit ok op_="); pint(op_); prn("\n");
+    // ==== sys-стабы ====
+    emit_stubs();
+    // ==== .data ====
+    while op_&15 { m8(0); }
+    doff=op_;
+    i=0; while i<dsz { stb(ob+op_, ldb(ce+i)); op_=op_+1; i=i+1; }
+    while op_&15 { m8(0); }
+    toff=op_;
+    i=0; while i<32 { if sta[i]==0 { m64(KBASE+badpos); } else { m64(KBASE+sta[i]); } i=i+1; }
+    // ==== rdata ====
+    lab(1); m64(0);                        // g_heapp
+    lab(2); m64(0); m64(0);                // tspec
+    lab(7); i=0; while i<520 { m8(0); i=i+1; }   // pathbuf
+    i=0; while i<32 { m8(0); i=i+1; }      // itobuf
+    lab(3);                                // itobuf_end
+    filesz=op_;
+    // ==== патч ehdr ====
+    poke64(ob+0x60, filesz);
+    poke64(ob+0x68, filesz+HEAP+OPS+CST);
+    // ==== fx-фиксапы стабов ====
+    i=0; while i<nfx_ {
+        pos=fx_p[i]; tp=fx_l[i]; lp=labpos(tp);
+        if fx_k[i]==2 { stb(ob+pos, (lp-(pos+1))&255); i=i+1; continue; }
+        if tp==4 { va=KBASE+filesz; }
+        if tp==5 { va=KBASE+filesz+HEAP+OPS; }
+        if tp==6 { va=KBASE+filesz+HEAP+OPS+CST; }
+        if tp<4 { va=KBASE+lp; }
+        if tp>6 { va=KBASE+lp; }
+        if fx_k[i]==1 { poke64(ob+pos, va); }
+        if fx_k[i]==3 { std(ob+pos, va); }
+        i=i+1;
+    }
+    // ==== фиксапы кода ====
+    i=0; while i<nj_ { pos=jf_[i*2]; tp=jf_[i*2+1]; if tp<0 { exit(1); } if tp>=csz { exit(1); } std(ob+pos, map[tp]-(pos+4)); i=i+1; }
+    i=0; while i<nd_ { pos=df_[i*2]; v=df_[i*2+1]; poke64(ob+pos, KBASE+doff+v); i=i+1; }
+    i=0; while i<ns_ { pos=sf_[i]; std(ob+pos, KBASE+toff); i=i+1; }
+    i=0; while i<nc_ { pos=cf_[i*2]; tp=cf_[i*2+1]; if tp<0 { exit(1); } if tp>=csz { exit(1); } poke64(ob+pos, KBASE+map[tp]); i=i+1; }
+    fwrite("out.elf", ob, op_);
+    exit(0);
+}

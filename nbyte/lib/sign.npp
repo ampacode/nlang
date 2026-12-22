@@ -1,0 +1,170 @@
+// sign — APK Signature Scheme v2 на n++ (fn-стиль).
+// Signing block ставится ПЕРЕД Central Directory:
+//   [size u64][ID-VALUE pairs]*[size u64]["APK Sig Block 42"]
+// Pair: [len u64][id u32][value]. Наш id = 0x7109871a (v2).
+// v2 value = [len u32][signer]: [len u32][signed_data][len u32][sigs][len u32][pubkey]
+// signed_data = [len u32][digests]+[len u32][certs]+[len u32][attrs=0]
+// digests: [len u32][alg u32=0x0103][len u32=32][sha256(contents)]
+// contents digest: chunked — по 1MB: sha256(0xA5|u32 nchunks|chunk*),
+//   финальный кусок может быть < 1MB.
+// Хешируются ТРИ части zip: locals, signing-block-байты-до-CD исключены —
+//   нет: части = (1) всё до signing block (locals), (2) central dir,
+//   (3) eocd (с cd_offset ПЕРЕСЧИТАННЫМ на позицию после sblock).
+// Зависимости: buf, sha256, rsa.
+
+import buf;
+import sha256;
+import rsa;
+
+let SB_ID = 0x7109871a
+
+// chunk-дайджесты одной секции → в subs (32 байта на чанк),
+// возврат = число чанков. Chunk: sha256(0xA5|u32 clen|data).
+fn part_digest(int st, int src, int len, int subs) {
+    int nchunks = (len + 1048575) / 1048576;
+    int i = 0;
+    while i < nchunks {
+        int off = i * 1048576;
+        int clen = len - off;
+        if clen > 1048576 { clen = 1048576; }
+        int cb = alloc(5 + clen);
+        stb(cb, 0xa5);
+        stb(cb + 1, clen & 255);
+        stb(cb + 2, (clen >> 8) & 255);
+        stb(cb + 3, (clen >> 16) & 255);
+        stb(cb + 4, (clen >> 24) & 255);
+        int j = 0;
+        while j < clen { stb(cb + 5 + j, ldb(src + off + j)); j = j + 1; }
+        int dh = sh_hash(st, cb, 5 + clen);
+        j = 0;
+        while j < 32 { stb(subs + i * 32 + j, ldb(dh + j)); j = j + 1; }
+        i = i + 1;
+    }
+    return nchunks;
+}
+
+// apksign(z, out_path) — полная v2-подпись zip z → файл
+// требует загруженный rsa: rsa_st
+fn apksign(int z, int rsa_st, int path) {
+    int b = *(z);
+    // 1. locals
+    zip_emit_locals(z);
+    // 2. CD+EOCD в отдельный буфер (LHO уже сохранены в z)
+    int cd = buf_new(1024 * 1024);
+    int cd_off = zip_emit_cd_into(z, cd);
+    int eocd_off = *(cd + 8);
+    zip_eocd_into(z, cd, cd_off);
+    // 3. eocd-копия (cd_offset сдвинется на sb_size — патч в apksign2)
+    int eocd_copy = alloc(64);
+    int eocd_len = *(cd + 8) - eocd_off;
+    int i = 0;
+    while i < eocd_len {
+        stb(eocd_copy + i, ldb(*(cd) + eocd_off + i));
+        i = i + 1;
+    }
+    return apksign2(z, rsa_st, path, b, cd, cd_off, eocd_off,
+                    eocd_copy, eocd_len);
+}
+
+// размер v2-value посчитать заранее (все поля фиксированной длины
+// кроме cert/pubkey — они из rsa_st)
+fn apksign2(int z, int rsa_st, int path, int b, int cd, int cd_off, int eocd_off, int eocd_copy, int eocd_len) {
+    int st = sh_new();
+    int certlen = *(rsa_st + 24);
+    int pubklen = *(rsa_st + 40);
+    // v2 value layout:
+    //   u32 signer_len | signer
+    //   signer: u32 sd_len | signed_data | u32 sigs_len | sigs
+    //          | u32 pubk_len | pubkey
+    //   signed_data: u32 dig_len | digests | u32 certs_len | certs
+    //               | u32 attrs_len=0
+    //   digests: u32 alg_dig_len | (u32 alg=0x0103 | u32 32 | digest)
+    //   sigs: u32 alg_sig_len | (u32 alg | u32 sig_len | sig)
+    int digests_len = 4 + (4 + 4 + 32);
+    int certs_len = 4 + certlen;
+    int sd_len = 4 + digests_len + 4 + certs_len + 4;
+    int sigs_len = 4 + (4 + 4 + 256);
+    int signer_len = 4 + sd_len + 4 + sigs_len + 4 + pubklen;
+    int value_len = 4 + 4 + signer_len;
+    // signing block: u64 size | u64 pair_len | u32 id | value
+    //               | u64 size | magic(16)
+    int pair_len = 4 + value_len;
+    int sb_size = 8 + 8 + pair_len + 8 + 16;
+    // digest-версия eocd: cd_offset = locals_len (как будто sblock нет).
+    // В ФАЙЛ еocd пишется с реальным offset = locals_len + sb_size.
+    int localslen = *(b + 8);
+    int i = 0;
+    while i < 4 {
+        stb(eocd_copy + 16 + i, (localslen >> (i * 8)) & 255);
+        i = i + 1;
+    }
+    // content digest: chunk-дайджесты трёх секций плоско,
+    // итог = sha256(0xA5 | u32 total_chunks | d1..dN)
+    int part1len = *(b + 8);
+    int part2len = eocd_off - cd_off;
+    int nc = (part1len + 1048575) / 1048576
+           + (part2len + 1048575) / 1048576
+           + (eocd_len + 1048575) / 1048576;
+    int subs = alloc(nc * 32);
+    int n1 = part_digest(st, *(b), part1len, subs);
+    int n2 = part_digest(st, *(cd) + cd_off, part2len, subs + n1 * 32);
+    int n3 = part_digest(st, eocd_copy, eocd_len, subs + (n1 + n2) * 32);
+    int top = alloc(5 + nc * 32);
+    stb(top, 0x5a);
+    stb(top + 1, nc & 255); stb(top + 2, 0); stb(top + 3, 0); stb(top + 4, 0);
+    i = 0;
+    while i < nc * 32 { stb(top + 5 + i, ldb(subs + i)); i = i + 1; }
+    int digest = sh_hash(st, top, 5 + nc * 32);
+    // signed_data в отдельный буфер — подпись идёт по sd целиком
+    int sd = buf_new(4096 + certlen);
+    buf_i32(sd, digests_len);
+    buf_i32(sd, 4 + 4 + 32);               // digest entry len
+    buf_i32(sd, 0x0103);                   // SHA256+RSA PKCS1
+    buf_i32(sd, 32);
+    buf_bytes(sd, digest, 32);
+    buf_i32(sd, certs_len);
+    buf_i32(sd, certlen);
+    buf_bytes(sd, *(rsa_st + 16), certlen);
+    buf_i32(sd, 0);                        // attrs len
+    int sd_len2 = *(sd + 8);
+    int sdhash = sh_hash(st, *(sd), sd_len2);
+    int sig = rsa_sign(rsa_st, sdhash);
+    // собираем signing block в буфер sb
+    int sb = buf_new(8192 + certlen + pubklen);
+    buf_i64(sb, sb_size - 8);              // size (без первого поля)
+    buf_i64(sb, pair_len);
+    buf_i32(sb, SB_ID);
+    // value = u32 signers_list_len | (u32 signer_len | signer)
+    buf_i32(sb, 4 + signer_len);
+    buf_i32(sb, signer_len);
+    // signer
+    buf_i32(sb, sd_len);
+    // signed_data
+    buf_bytes(sb, *(sd), *(sd + 8));
+    buf_i32(sb, sigs_len);
+    buf_i32(sb, 4 + 4 + 256);              // sig entry len
+    buf_i32(sb, 0x0103);
+    buf_i32(sb, 256);
+    buf_bytes(sb, sig, 256);
+    buf_i32(sb, pubklen);
+    buf_bytes(sb, *(rsa_st + 32), pubklen);
+    // хвост
+    buf_i64(sb, sb_size - 8);
+    int magic = "APK Sig Block 42";
+    i = 0;
+    while i < 16 { buf_i8(sb, ldb(magic + i)); i = i + 1; }
+    // файл-версия eocd: реальный offset CD = locals_len + sb_size
+    int newoff = *(b + 8) + sb_size;
+    i = 0;
+    while i < 4 {
+        stb(eocd_copy + 16 + i, (newoff >> (i * 8)) & 255);
+        i = i + 1;
+    }
+    // выходной файл = locals + sblock + cd + eocd(патченный)
+    int out = buf_new(*(b + 8) + sb_size + *(cd + 8) + 64);
+    buf_bytes(out, *(b), *(b + 8));
+    buf_bytes(out, *(sb), *(sb + 8));
+    buf_bytes(out, *(cd) + cd_off, *(cd + 8) - cd_off - eocd_len);
+    buf_bytes(out, eocd_copy, eocd_len);
+    return buf_save(out, path);
+}

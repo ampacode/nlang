@@ -1,0 +1,94 @@
+// list.npp — растущий массив qword-элементов (динамический int-вектор).
+// List {cap, len, data}: data = cap*8 байт; при переполнении — удвоение.
+// free нет: arena-модель (старые буферы освобождаются вместе с кучей).
+// API — java.util.ArrayList/Deque-стиль.
+//
+//   let v = new List()
+//   v.add(1)  v.get(i)  v.set(i, x)  v.remove(i)  v.insert(i, x)
+//   v.push(x) v.pop() v.peek()          — стек-семантика
+//   v.size() v.isEmpty() v.clear() v.contains(x) v.indexOf(x)
+
+type List =
+    int cap
+    int len
+    int data
+
+    let List _ =
+        cap = 8
+        len = 0
+        data = alloc(cap * 8)
+
+    let size _ =
+        len
+
+    let isEmpty _ =
+        len == 0
+
+    let get _ i =
+        *(data + i * 8)
+
+    let set _ i x =
+        *(data + i * 8) = x
+
+    let indexOf _ x =
+        let i = 0
+        while i < len
+            if *(data + i * 8) == x
+                return i
+            i = i + 1
+        return 0 - 1
+
+    let contains _ x =
+        this.indexOf(x) >= 0
+
+    let grow _ =
+        let nc = cap * 2
+        let nd = alloc(nc * 8)
+        let i = 0
+        while i < len
+            *(nd + i * 8) = *(data + i * 8)
+            i = i + 1
+        data = nd
+        cap = nc
+
+    let add _ x =
+        if len >= cap
+            this.grow()
+        *(data + len * 8) = x
+        len = len + 1
+
+    let push _ x =
+        this.add(x)
+
+    let peek _ =
+        *(data + (len - 1) * 8)
+
+    let pop _ =
+        len = len - 1
+        *(data + len * 8)
+
+    let insert _ i x =
+        if len >= cap
+            this.grow()
+        let j = len
+        while j > i
+            *(data + j * 8) = *(data + (j - 1) * 8)
+            j = j - 1
+        *(data + i * 8) = x
+        len = len + 1
+
+    let remove _ i =
+        let x = *(data + i * 8)
+        let j = i
+        while j < len - 1
+            *(data + j * 8) = *(data + (j + 1) * 8)
+            j = j + 1
+        len = len - 1
+        return x
+
+    let clear _ =
+        len = 0
+
+    let reserve _ n =
+        while cap < n
+            this.grow()

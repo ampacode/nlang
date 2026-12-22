@@ -1,0 +1,203 @@
+// bignum — большая арифметика для RSA-подписи APK.
+// Число = ptr на u32-limb'ы little-endian; размер в лимбах — первый
+// qword буфера: {nlimbs, limb0, limb1, ...} — limb = u32 в qword-ячейке
+// (по 8 байт на лимб — расточительно, но просто и qword-нативно).
+// Все умножения — 32×32→64 (переносимо, без 128-бит).
+// Зависимости: alloc.
+
+const int BN_LIMBS = 64;     // 2048 бит для RSA-2048
+
+public fn bn_new(int nlimbs) -> int {
+    int b = alloc((nlimbs + 1) * 8);
+    *(b) = nlimbs;
+    int i = 1;
+    while (i <= nlimbs) { *(b + i * 8) = 0; i = i + 1; }
+    return b;
+}
+
+public fn bn_from_hex(int hexptr) -> int {
+    // hexptr — asciiz hex (big-endian текст)
+    int l = 0;
+    while (ldb(hexptr + l) != 0) { l = l + 1; }
+    int b = bn_new(BN_LIMBS);
+    int i = 0;
+    while (i < l) {
+        int c = ldb(hexptr + l - 1 - i);
+        int v = 0;
+        if (c >= 48 && c <= 57) { v = c - 48; }
+        if (c >= 97 && c <= 102) { v = c - 87; }
+        if (c >= 65 && c <= 70) { v = c - 55; }
+        int limb = i / 8;
+        int sh = (i % 8) * 4;
+        *(b + 8 + limb * 8) = *(b + 8 + limb * 8) + (v << sh);
+        i = i + 1;
+    }
+    return b;
+}
+
+public fn bn_to_hex(int b) -> int {
+    int nl = *(b);
+    int out = alloc(nl * 8 + 1);
+    int i = nl * 8 - 1;
+    int started = 0;
+    int o = 0;
+    while (i >= 0) {
+        int v = ( *(b + 8 + (i / 8) * 8) >> ((i % 8) * 4) ) & 15;
+        if (v != 0 || started == 1 || i == 0) {
+            started = 1;
+            int c = 48 + v;
+            if (v > 9) { c = 87 + v; }
+            stb(out + o, c); o = o + 1;
+        }
+        i = i - 1;
+    }
+    stb(out + o, 0);
+    return out;
+}
+
+// a < b → 1; ==0; >-1
+public fn bn_cmp(int a, int b) -> int {
+    int nl = *(a);
+    int i = nl - 1;
+    while (i >= 0) {
+        int av = *(a + 8 + i * 8);
+        int bv = *(b + 8 + i * 8);
+        if (av < bv) { return 0 - 1; }
+        if (av > bv) { return 1; }
+        i = i - 1;
+    }
+    return 0;
+}
+
+public fn bn_add(int a, int b, int out) -> int {
+    int nl = *(a);
+    int carry = 0;
+    int i = 0;
+    while (i < nl) {
+        int s = *(a + 8 + i * 8) + *(b + 8 + i * 8) + carry;
+        if (s > 0xFFFFFFFF) { carry = 1; s = s - 0x100000000; }
+        else { carry = 0; }
+        *(out + 8 + i * 8) = s;
+        i = i + 1;
+    }
+    return carry;
+}
+
+public fn bn_sub(int a, int b, int out) -> int {
+    int nl = *(a);
+    int bor = 0;
+    int i = 0;
+    while (i < nl) {
+        int av = *(a + 8 + i * 8);
+        int bv = *(b + 8 + i * 8) + bor;
+        if (av >= bv) { *(out + 8 + i * 8) = av - bv; bor = 0; }
+        else { *(out + 8 + i * 8) = av + 0x100000000 - bv; bor = 1; }
+        i = i + 1;
+    }
+    return bor;
+}
+
+// out(2n limbs) = a * b — школьное умножение u32-лимбов
+public fn bn_mul(int a, int b, int out) -> int {
+    int nl = *(a);
+    int i = 0;
+    while (i < nl * 2) { *(out + 8 + i * 8) = 0; i = i + 1; }
+    i = 0;
+    while (i < nl) {
+        int carry = 0;
+        int av = *(a + 8 + i * 8);
+        int j = 0;
+        while (j < nl) {
+            int p = av * *(b + 8 + j * 8) + *(out + 8 + (i + j) * 8) + carry;
+            *(out + 8 + (i + j) * 8) = p & 0xFFFFFFFF;
+            carry = (p >> 32) & 0xFFFFFFFF;
+            j = j + 1;
+        }
+        int pos = i + nl;
+        int acc = *(out + 8 + pos * 8) + carry;
+        while (acc > 0xFFFFFFFF) {
+            *(out + 8 + pos * 8) = acc & 0xFFFFFFFF;
+            pos = pos + 1;
+            acc = *(out + 8 + pos * 8) + 1;
+        }
+        *(out + 8 + pos * 8) = acc;
+        i = i + 1;
+    }
+    return 0;
+}
+
+public fn bn_bit(int a, int i) -> int {
+    return (*(a + 8 + (i / 32) * 8) >> (i % 32)) & 1;
+}
+
+public fn bn_nbits(int a) -> int {
+    int nl = *(a);
+    int i = nl - 1;
+    while (i >= 0) {
+        int v = *(a + 8 + i * 8);
+        if (v != 0) {
+            int b = 31;
+            while (b >= 0) {
+                if (((v >> b) & 1) != 0) { return i * 32 + b + 1; }
+                b = b - 1;
+            }
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
+public fn bn_shl1(int a, int out) -> int {
+    int nl = *(a);
+    int carry = 0;
+    int i = 0;
+    while (i < nl) {
+        int v = *(a + 8 + i * 8);
+        *(out + 8 + i * 8) = ((v << 1) | carry) & 0xFFFFFFFF;
+        carry = (v >> 31) & 1;
+        i = i + 1;
+    }
+    return carry;
+}
+
+// out = a mod m — побитовое длинное деление
+public fn bn_mod(int a, int m, int out) -> int {
+    int nl = *(m);
+    int rem = bn_new(nl);
+    int i = bn_nbits(a) - 1;
+    while (i >= 0) {
+        int cry = bn_shl1(rem, rem);
+        int bit = bn_bit(a, i);
+        *(rem + 8) = *(rem + 8) | bit;
+        if (cry == 1 || bn_cmp(rem, m) >= 0) { bn_sub(rem, m, rem); }
+        i = i - 1;
+    }
+    int j = 0;
+    while (j < nl) { *(out + 8 + j * 8) = *(rem + 8 + j * 8); j = j + 1; }
+    return 0;
+}
+
+// out = base^exp mod m — квадрат-умножение
+public fn bn_modexp(int base, int exp, int m, int out) -> int {
+    int nl = *(m);
+    int r = bn_new(nl);
+    *(r + 8) = 1;
+    int bb = bn_new(nl);
+    bn_mod(base, m, bb);
+    int i = 0;
+    int nb = bn_nbits(exp);
+    while (i < nb) {
+        if (bn_bit(exp, i) == 1) {
+            int t = bn_new(nl * 2);
+            bn_mul(r, bb, t);
+            bn_mod(t, m, r);
+        }
+        int t2 = bn_new(nl * 2);
+        bn_mul(bb, bb, t2);
+        bn_mod(t2, m, bb);
+        i = i + 1;
+    }
+    int j = 0;
+    while (j < nl) { *(out + 8 + j * 8) = *(r + 8 + j * 8); j = j + 1; }
+    return 0;
+}

@@ -1,0 +1,18 @@
+// fs.npp — файловые обёртки поверх sys(4/5/13).
+// fread(path) — встроенный: читает файл в новый буфер, размер = gsz.
+// Пустой или отсутствующий файл -> gsz == 0.
+
+let flen _ = gsz
+
+let readf path = fread(path)
+
+// fexists(path) — файл существует и непуст
+let fexists path =
+    fread(path)
+    gsz > 0
+
+// fwritef(path,buf,n) — записать n байт; вернёт 0 при успехе
+let fwritef path buf n = sys(4, path, buf, n)
+
+// fappend(path,buf,n) — дописать в конец
+let fappend path buf n = sys(13, path, buf, n)

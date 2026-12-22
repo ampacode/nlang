@@ -1,0 +1,31 @@
+// tree.npp — узел дерева {tag, val, kids}: дети — List указателей на Tree.
+// Для AST в компиляторе: tag = вид узла, val = qword-полезная нагрузка
+// (смещение имени, число, указатель на таблицу и т.п.)
+// Один ctor: Tree(tag, val). Перегрузки ctor'ов в n++ нет.
+//
+//   let t = new Tree(TAG, val)
+//   t.add(child)  t.child(i) -> Tree  t.childCount()  t.isLeaf()
+
+import list
+
+type Tree =
+    int tag
+    int val
+    List kids      // указатели на дочерние Tree
+
+    let Tree _ t v =
+        tag = t
+        val = v
+        kids = new List()
+
+    let add _ kid =
+        this.kids.add(kid)
+
+    let child _ i -> Tree =
+        this.kids.get(i)
+
+    let childCount _ =
+        this.kids.size()
+
+    let isLeaf _ =
+        this.kids.isEmpty()

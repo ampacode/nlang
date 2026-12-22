@@ -1,0 +1,223 @@
+// buf — байт-буфер вывода с метками и фиксапами (fn-стиль).
+// Структура (qword-слоты):
+//   [0]=base [8]=len [16]=cap [24]=nlab [32]=lnames [40]=loffs
+//   [48]=nfix [56]=foff [64]=fkind [72]=fname
+// fixup kind: 0=abs64 1=rel32 2=rel26(a64) 3=adrp 4=abs32 5=rel19(a64)
+// Зависимости: sys3 alloc, stb/ldb, str.npp (seq).
+
+import str;
+
+let BLMAX = 256                  // макс. меток/фиксапов на буфер
+
+fn buf_new(int cap) {
+    int b = alloc(80);
+    *(b)      = alloc(cap);
+    *(b + 8)  = 0;
+    *(b + 16) = cap;
+    *(b + 24) = 0;
+    *(b + 32) = alloc(BLMAX * 8);
+    *(b + 40) = alloc(BLMAX * 8);
+    *(b + 48) = 0;
+    *(b + 56) = alloc(BLMAX * 8);
+    *(b + 64) = alloc(BLMAX * 8);
+    *(b + 72) = alloc(BLMAX * 8);
+    return b;
+}
+
+fn buf_at(int b) { return *(b + 8); }
+
+fn buf_ensure(int b, int need) {
+    if *(b + 8) + need <= *(b + 16) { return 0; }
+    int ncap = *(b + 16) * 2;
+    if ncap < *(b + 8) + need { ncap = *(b + 8) + need + 4096; }
+    int nb = alloc(ncap);
+    int i = 0;
+    while i < *(b + 8) {
+        stb(nb + i, ldb(*(b) + i));
+        i = i + 1;
+    }
+    *(b) = nb;
+    *(b + 16) = ncap;
+    return 0;
+}
+
+fn buf_i8(int b, int v) {
+    buf_ensure(b, 1);
+    stb(*(b) + *(b + 8), v & 255);
+    *(b + 8) = *(b + 8) + 1;
+    return 0;
+}
+
+fn buf_i16(int b, int v) {
+    buf_i8(b, v);
+    buf_i8(b, v >> 8);
+    return 0;
+}
+
+fn buf_i32(int b, int v) {
+    buf_i8(b, v);
+    buf_i8(b, v >> 8);
+    buf_i8(b, v >> 16);
+    buf_i8(b, v >> 24);
+    return 0;
+}
+
+fn buf_i64(int b, int v) {
+    int i = 0;
+    while i < 8 {
+        buf_i8(b, v >> (i * 8));
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn buf_bytes(int b, int src, int count) {
+    buf_ensure(b, count);
+    int i = 0;
+    while i < count {
+        stb(*(b) + *(b + 8) + i, ldb(src + i));
+        i = i + 1;
+    }
+    *(b + 8) = *(b + 8) + count;
+    return 0;
+}
+
+fn buf_zeros(int b, int count) {
+    buf_ensure(b, count);
+    int i = 0;
+    while i < count {
+        stb(*(b) + *(b + 8) + i, 0);
+        i = i + 1;
+    }
+    *(b + 8) = *(b + 8) + count;
+    return 0;
+}
+
+fn buf_align(int b, int boundary) {
+    while *(b + 8) % boundary != 0 { buf_i8(b, 0); }
+    return 0;
+}
+
+fn buf_asciiz(int b, int s) {
+    int i = 0;
+    while ldb(s + i) != 0 {
+        buf_i8(b, ldb(s + i));
+        i = i + 1;
+    }
+    buf_i8(b, 0);
+    return 0;
+}
+
+// --- метки ---
+
+fn buf_label(int b, int name) {
+    int n = *(b + 24);
+    *(*(b + 32) + n * 8) = name;
+    *(*(b + 40) + n * 8) = *(b + 8);
+    *(b + 24) = n + 1;
+    return 0;
+}
+
+fn buf_labeled(int b, int name) {
+    int i = 0;
+    while i < *(b + 24) {
+        if seq(*(*(b + 32) + i * 8), name) != 0 {
+            return *(*(b + 40) + i * 8);
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// --- фиксапы ---
+
+fn buf_fixptr(int b, int kind, int name) {
+    int n = *(b + 48);
+    *(*(b + 56) + n * 8) = *(b + 8);
+    *(*(b + 64) + n * 8) = kind;
+    *(*(b + 72) + n * 8) = name;
+    *(b + 48) = n + 1;
+    return *(b + 8);
+}
+
+fn buf_abs64(int b, int name) { buf_fixptr(b, 0, name); buf_i64(b, 0); return 0; }
+fn buf_abs32(int b, int name) { buf_fixptr(b, 4, name); buf_i32(b, 0); return 0; }
+fn buf_rel32(int b, int name) { buf_fixptr(b, 1, name); buf_i32(b, 0); return 0; }
+fn buf_rel26(int b, int top, int name) { buf_fixptr(b, 2, name); buf_i32(b, top); return 0; }
+fn buf_adrp(int b, int atop, int dtop, int name) {
+    buf_fixptr(b, 3, name);
+    buf_i32(b, atop);
+    buf_i32(b, dtop);
+    return 0;
+}
+fn buf_rel19(int b, int top, int name) { buf_fixptr(b, 5, name); buf_i32(b, top); return 0; }
+
+// --- патчинг ---
+
+fn buf_patch32(int b, int off, int v) {
+    int i = 0;
+    while i < 4 {
+        stb(*(b) + off + i, (v >> (i * 8)) & 255);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn buf_patch64(int b, int off, int v) {
+    int i = 0;
+    while i < 8 {
+        stb(*(b) + off + i, (v >> (i * 8)) & 255);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn buf_ld32(int b, int off) {
+    return ldb(*(b) + off) + (ldb(*(b) + off + 1) << 8)
+         + (ldb(*(b) + off + 2) << 16) + (ldb(*(b) + off + 3) << 24);
+}
+
+// image_base — VA buf[0] в загруженном образе.
+fn buf_resolve(int b, int image_base) {
+    int i = 0;
+    while i < *(b + 48) {
+        int off = *(*(b + 56) + i * 8);
+        int kind = *(*(b + 64) + i * 8);
+        int target = buf_labeled(b, *(*(b + 72) + i * 8));
+        if kind == 0 { buf_patch64(b, off, image_base + target); }
+        if kind == 1 { buf_patch32(b, off, target - (off + 4)); }
+        if kind == 4 { buf_patch32(b, off, image_base + target); }
+        if kind == 2 {
+            int rel = (target - off) / 4;
+            int insn = buf_ld32(b, off);
+            insn = (insn & (0 - 0x03FFFFFF - 1)) | (rel & 0x03FFFFFF);
+            buf_patch32(b, off, insn);
+        }
+        if kind == 5 {
+            int rel = (target - off) / 4;
+            int insn = buf_ld32(b, off);
+            insn = (insn & (0 - 0x00FFFFE0 - 1)) | ((rel & 0x7FFFF) << 5);
+            buf_patch32(b, off, insn);
+        }
+        if kind == 3 {
+            int tpage = (image_base + target) >> 12;
+            int ipage = (image_base + off) >> 12;
+            int imm = tpage - ipage;
+            int ai = buf_ld32(b, off);
+            ai = (ai & 0x9F00001F)
+               | ((imm & 3) << 29) | (((imm >> 2) & 0x7FFFF) << 5);
+            buf_patch32(b, off, ai);
+            int di = buf_ld32(b, off + 4);
+            di = (di & 0xFFC003FF)
+               | (((image_base + target) & 4095) << 10);
+            buf_patch32(b, off + 4, di);
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// запись буфера в файл (sys4 fwrite)
+fn buf_save(int b, int path) {
+    return fwrite(path, *(b), *(b + 8));
+}

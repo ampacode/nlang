@@ -1,0 +1,191 @@
+// axml — эмиттер бинарного AndroidManifest.xml (AXML) (fn-стиль).
+// Формат: [XML_hdr][string pool][resource map][xml events].
+// Строки в пуле UTF-8, length-prefixed (len<0x80 — 1 байт,
+// иначе 0x80|hi,lo). Атрибуты: {ns u32, name u32, raw u32,
+//   Res_value{size u16,res0 u8,type u8,data u32}}.
+// Типы: 0x03 string, 0x10 int, 0x12 bool.
+// Структура: [0]=pool [8]=pooln [16]=resids [24]=b(Buf) [32]=namelen
+// Имена атрибутов ИДУТ ПЕРВЫМИ — resmap покрывает их.
+// Зависимости: buf, str.
+
+import buf;
+import str;
+
+let AX_STR = 3
+let AX_INT = 0x10
+let AX_BOOL = 0x12
+let AXPMAX = 256                 // макс. строк в пуле
+
+fn ax_new() {
+    int x = alloc(40);
+    *(x)      = alloc(AXPMAX * 8);
+    *(x + 8)  = 0;
+    *(x + 16) = alloc(AXPMAX * 8);
+    *(x + 24) = buf_new(0x40000);
+    *(x + 32) = 0;
+    return x;
+}
+
+// строка → индекс (1-based; 0 = нет)
+fn ax_find(int x, int s) {
+    int i = 0;
+    while i < *(x + 8) {
+        if seq(*(*(x) + i * 8), s) != 0 { return i + 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn ax_intern(int x, int s) {
+    int cur = ax_find(x, s);
+    if cur != 0 { return cur; }
+    int n = *(x + 8);
+    *(*(x) + n * 8) = s;
+    *(*(x + 16) + n * 8) = 0;
+    *(x + 8) = n + 1;
+    return n + 1;
+}
+
+// имя атрибута с resid — идут первыми в пуле
+fn ax_attr_name(int x, int s, int resid) {
+    int cur = ax_find(x, s);
+    if cur != 0 { return cur; }
+    int n = *(x + 8);
+    *(*(x) + n * 8) = s;
+    *(*(x + 16) + n * 8) = resid;
+    *(x + 8) = n + 1;
+    *(x + 32) = n + 1;           // namelen = сколько первых строк
+    return n + 1;
+}
+
+// start_elem: attrs — плоский ptr на int'ы {ns, name, type, raw, data}
+// × nattr; ns/name/raw — 1-based индексы пула (0 = нет → 0xFFFFFFFF)
+fn ax_start_elem(int x, int name, int attrs, int nattr, int line) {
+    int b = *(x + 24);
+    buf_i16(b, 0x0102);
+    buf_i16(b, 16);
+    buf_i32(b, 36 + nattr * 20);
+    buf_i32(b, line);
+    buf_i32(b, 0xFFFFFFFF);              // comment
+    buf_i32(b, 0xFFFFFFFF);              // ns
+    buf_i32(b, ax_find(x, name) - 1);
+    buf_i16(b, 20);                      // attributeStart
+    buf_i16(b, 20);                      // attributeSize
+    buf_i16(b, nattr);
+    buf_i16(b, 0); buf_i16(b, 0); buf_i16(b, 0);
+    int i = 0;
+    while i < nattr {
+        int ns = *(attrs + i * 40);
+        if ns == 0 { buf_i32(b, 0xFFFFFFFF); }
+        else       { buf_i32(b, ns - 1); }
+        buf_i32(b, *(attrs + i * 40 + 8) - 1);      // name idx
+        int raw = *(attrs + i * 40 + 24);
+        if raw == 0 { buf_i32(b, 0xFFFFFFFF); }
+        else        { buf_i32(b, raw - 1); }
+        buf_i16(b, 8);
+        buf_i8(b, 0);
+        buf_i8(b, *(attrs + i * 40 + 16));          // dataType
+        buf_i32(b, *(attrs + i * 40 + 32));         // data
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn ax_end_elem(int x, int name, int line) {
+    int b = *(x + 24);
+    buf_i16(b, 0x0103);
+    buf_i16(b, 16);
+    buf_i32(b, 24);
+    buf_i32(b, line);
+    buf_i32(b, 0xFFFFFFFF);
+    buf_i32(b, 0xFFFFFFFF);
+    buf_i32(b, ax_find(x, name) - 1);
+    return 0;
+}
+
+fn ax_start_ns(int x, int prefix, int uri, int line) {
+    int b = *(x + 24);
+    buf_i16(b, 0x0100);
+    buf_i16(b, 16);
+    buf_i32(b, 24);
+    buf_i32(b, line);
+    buf_i32(b, 0xFFFFFFFF);
+    buf_i32(b, ax_find(x, prefix) - 1);
+    buf_i32(b, ax_find(x, uri) - 1);
+    return 0;
+}
+
+fn ax_end_ns(int x, int prefix, int uri, int line) {
+    int b = *(x + 24);
+    buf_i16(b, 0x0101);
+    buf_i16(b, 16);
+    buf_i32(b, 24);
+    buf_i32(b, line);
+    buf_i32(b, 0xFFFFFFFF);
+    buf_i32(b, ax_find(x, prefix) - 1);
+    buf_i32(b, ax_find(x, uri) - 1);
+    return 0;
+}
+
+fn ax_emit_pool(int x) {
+    int b = *(x + 24);
+    int start = *(b + 8);
+    int pooln = *(x + 8);
+    buf_i16(b, 0x0001);                  // RES_STRING_POOL_TYPE
+    buf_i16(b, 28);
+    buf_i32(b, 0);                       // size — патч в конце
+    buf_i32(b, pooln);
+    buf_i32(b, 0);                       // styleCount
+    buf_i32(b, 0x100);                   // UTF-8 flag
+    buf_i32(b, 28 + pooln * 4);          // stringsStart
+    buf_i32(b, 0);                       // stylesStart
+    int ofs_at = *(b + 8);
+    int i = 0;
+    while i < pooln { buf_i32(b, 0); i = i + 1; }
+    int strbase = *(b + 8);
+    i = 0;
+    while i < pooln {
+        buf_patch32(b, ofs_at + i * 4, *(b + 8) - strbase);
+        int s = *(*(x) + i * 8);
+        int l = strlen(s);
+        // UTF-8 pool: ДВА префикса — utf16len, затем utf8len (ASCII → =l)
+        if l < 128 { buf_i8(b, l); buf_i8(b, l); }
+        else {
+            buf_i8(b, 0x80 | (l >> 8)); buf_i8(b, l & 255);
+            buf_i8(b, 0x80 | (l >> 8)); buf_i8(b, l & 255);
+        }
+        int j = 0;
+        while j < l { buf_i8(b, ldb(s + j)); j = j + 1; }
+        buf_i8(b, 0);
+        i = i + 1;
+    }
+    buf_align(b, 4);
+    buf_patch32(b, start + 4, *(b + 8) - start);
+    return 0;
+}
+
+fn ax_emit_resmap(int x) {
+    int b = *(x + 24);
+    buf_i16(b, 0x0180);                  // RES_XML_RESOURCE_MAP_TYPE
+    buf_i16(b, 8);
+    buf_i32(b, 8 + *(x + 32) * 4);
+    int i = 0;
+    while i < *(x + 32) {
+        buf_i32(b, *(*(x + 16) + i * 8));
+        i = i + 1;
+    }
+    return 0;
+}
+
+// первые 8 байт файла
+fn axml_hdr(int b) {
+    buf_i16(b, 0x0003);                  // RES_XML_TYPE
+    buf_i16(b, 8);
+    buf_i32(b, 0);                       // size — патч в tail
+    return 0;
+}
+
+fn axml_tail(int b) {
+    buf_patch32(b, 4, *(b + 8));
+    return 0;
+}

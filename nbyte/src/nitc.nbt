@@ -1,0 +1,3665 @@
+; ============ nitc: nit -> .nbt ============
+; читает in.nit, пишет out.nbt
+; токены: {type,ptr,len} *24B в tbuf
+; type: 0=eof 1=id 2=num 3=str 4=kw else=char(или c1<<8|c2 для 2-симв.)
+
+; ================= MAIN =================
+        pushd inb
+        sys 05
+        st fsz
+        st fptr
+        ; буферы
+        ; буферы
+        pushi 200000
+        sys 03
+        st obuf
+        pushi 80000
+        sys 03
+        st dobuf
+        pushi 40000
+        sys 03
+        st gtab
+        pushi 40000
+        sys 03
+        st ftab
+        pushi 80000
+        sys 03
+        st loca
+        pushi 40000
+        sys 03
+        st argt
+        pushi 40000
+        sys 03
+        st ctab
+        pushi 80000
+        sys 03
+        st stab
+        pushi 1000
+        sys 03
+        st ebuf
+        ld fptr
+        st sp_
+        ld fptr
+        ld fsz
+        add
+        st se_
+        ; ---- точка входа: call main; halt ----
+        pushd spc
+        pushb 8
+        call ew
+        pushd w_call
+        pushb 4
+        call ew
+        pushb 20
+        call eo
+        pushd w_mnm
+        pushb 4
+        call ew
+        pushb 0A
+        call eo
+        pushd spc
+        pushb 8
+        call ew
+        pushd w_halt
+        pushb 4
+        call ew
+        pushb 0A
+        call eo
+        ; ---- токенизатор ----
+        call tknz
+        ld tbuf
+        st tc_
+        call parse
+        ; ---- data секция ----
+        pushd dtok
+        pushb 7
+        call ew              ; "\n.data\n"
+        ld dobuf
+        ld dop
+        call ew              ; data-текст
+        pushd w_gszl
+        pushb A
+        call ew              ; "gsz: dq 0\n"
+        ; выход
+        pushd outn
+        ld obuf
+        ld op
+        sys 04
+        pushi 0
+        sys 00
+
+; ================= токенизатор =================
+; tknz: сканирует [sp_,se_) -> tbuf {type,ptr,len}
+tknz:   ld fptr
+        ld fsz
+        add
+        st te_              ; конец текста (переисп.)
+        pushi 200000
+        sys 03
+        st tbuf
+        ld tbuf
+        st tp_              ; указатель записи
+        ld fptr
+        st sc_              ; каретка сканера
+tkl:    ld sc_
+        ld te_
+        ge
+        jnz tke
+        call ws_
+        jz tke              ; нет символов
+        ld sc_
+        ld8
+        st c_
+        ; комментарий //
+        ld c_
+        pushb 2F
+        eq
+        jz tk_nc
+        ld sc_
+        pushb 1
+        add
+        ld8
+        pushb 2F
+        eq
+        jz tk_nc
+tkcm:   ld sc_
+        pushb 1
+        add
+        st sc_
+        ld sc_
+        ld te_
+        lt
+        jz tkl
+        ld sc_
+        ld8
+        pushb 0A
+        ne
+        jnz tkcm
+        goto tkl
+tk_nc:  ; буква/_ -> идент/ключ
+        ld c_
+        call isa_
+        jz tk_nm
+        ld sc_
+        st ts_
+tkid:   call peek_
+        jz tkid2
+        ld sc_
+        ld8
+        call isan_
+        jz tkid2
+        sc_ = sc_ + #1
+        goto tkid
+tkid2:  call kwid_
+        st k_
+        ld k_
+        jz tk_id2
+        ; ключевое слово: type=4, len=kw-id
+        pushb 4
+        ld ts_
+        ld k_
+        goto tkw_
+tk_id2: pushb 1
+        ld ts_
+        ld sc_
+        ld ts_
+        sub
+tkw_:   call tput
+        goto tkl
+tk_nm:  ; цифра -> число
+        ld c_
+        call isd_
+        jz tk_st
+        ld sc_
+        st ts_
+tkn:    call peek_
+        jz tkn2
+        ld sc_
+        ld8
+        call isxn_
+        jz tkn2
+        sc_ = sc_ + #1
+        goto tkn
+tkn2:   pushb 2
+        ld ts_
+        ld sc_
+        ld ts_
+        sub
+        call tput
+        goto tkl
+tk_st:  ; " -> строка
+        ld c_
+        pushb 22
+        eq
+        jz tk_ch
+        ld sc_
+        st ts_
+        sc_ = sc_ + #1
+tkst:   call peek_
+        jz tkerr
+        ld sc_
+        ld8
+        pushb 22
+        eq
+        jnz tkn4
+        sc_ = sc_ + #1
+        goto tkst
+tkn4:   pushb 3
+        ld ts_
+        pushb 1
+        add
+        ld sc_
+        ld ts_
+        sub
+        pushb 1
+        sub
+        call tput
+        sc_ = sc_ + #1
+        goto tkl
+tk_ch:  ; ' -> символьный литерал (type=2, pos покрывает кавычки)
+        ld c_
+        pushb 27
+        eq
+        jz tk_pu
+        ld sc_
+        st ts_
+        sc_ = sc_ + #1
+tkch:   call peek_
+        jz tkerr
+        ld sc_
+        ld8
+        pushb 27
+        eq
+        jnz tkchd
+        sc_ = sc_ + #1
+        goto tkch
+tkchd:  pushb 2
+        ld ts_
+        ld sc_
+        pushb 1
+        add
+        ld ts_
+        sub
+        call tput
+        sc_ = sc_ + #1
+        goto tkl
+tk_pu:  ; пунктуация: одно или два символа
+        ld sc_
+        st ts_
+        ld sc_
+        pushb 1
+        add
+        ld te_
+        lt
+        jz tk_p1
+        ld sc_
+        ld8
+        pushb 8
+        shl
+        ld sc_
+        pushb 1
+        add
+        ld8
+        or
+        dup
+        call isop2_
+        jz tk_p1x
+        ; двухсимвольный оператор
+        st c_
+        ld c_
+        ld ts_
+        pushb 2
+        call tput
+        sc_ = sc_ + #2
+        goto tkl
+tk_p1x: pop
+tk_p1:  ld c_
+        ld ts_
+        pushb 1
+        call tput
+        sc_ = sc_ + #1
+        goto tkl
+tkerr:  pushi 45
+        pushb 1
+        sys 00
+tke:    ; eof-токен
+        pushb 0
+        ld sc_
+        pushb 0
+        call tput
+        ret
+
+; tput(type,ptr,len): положить токен в tbuf
+tput:   st tl_
+        st tt_p
+        st tt_
+        ld tp_
+        ld tt_
+        swap
+        st64
+        ld tp_
+        pushb 8
+        add
+        ld tt_p
+        swap
+        st64
+        ld tp_
+        pushb 10
+        add
+        ld tl_
+        swap
+        st64
+        tp_ = tp_ + #18
+        ld tp_
+        ld tbuf
+        sub
+        pushi 200000
+        ge
+        jz tput_ok
+        pushi 92
+        sys 00
+tput_ok:
+        ret
+
+; ws_: пропуск пробелов -> флаг (1 если ещё есть символ)
+ws_:    ld sc_
+        ld te_
+        ge
+        jnz ws0
+        ld sc_
+        ld8
+        st c_
+        ld c_
+        pushb 20
+        eq
+        jnz wsn
+        ld c_
+        pushb 09
+        eq
+        jnz wsn
+        ld c_
+        pushb 0A
+        eq
+        jnz wsn
+        ld c_
+        pushb 0D
+        eq
+        jnz wsn
+        pushb 1
+        ret
+wsn:    sc_ = sc_ + #1
+        goto ws_
+ws0:    pushb 0
+        ret
+
+; peek_: не скипает пробелы
+peek_:  ld sc_
+        ld te_
+        ge
+        jnz pk0_
+        ld sc_
+        ld8
+        st c_
+        pushb 1
+        ret
+pk0_:   pushb 0
+        ret
+
+; isa_: c_ буква/_ ?
+isa_:   ld c_
+        pushb 5F
+        eq
+        jnz isa1
+        ld c_
+        pushb 61
+        ge
+        jz isa2
+        ld c_
+        pushb 7A
+        le
+        jnz isa1
+isa2:   ld c_
+        pushb 41
+        ge
+        jz isa3
+        ld c_
+        pushb 5A
+        le
+        jnz isa1
+isa3:   pushb 0
+        ret
+isa1:   pushb 1
+        ret
+
+; isd_: c_ цифра ?
+isd_:   ld c_
+        pushb 30
+        ge
+        jz isd0
+        ld c_
+        pushb 39
+        le
+        jnz isd1
+isd0:   pushb 0
+        ret
+isd1:   pushb 1
+        ret
+
+; isan_: c_ буква/цифра/_ ?
+isan_:  call isd_
+        jnz isan1
+        call isa_
+        ret
+isan1:  pushb 1
+        ret
+
+; isxn_: c_ буква/цифра/_/x (для 0x...)
+isxn_:  call isan_
+        ret
+
+; isop2_: 16-бит пара в стеке -> флаг двухсимвольного оператора
+; пары: == != <= >= << >> && || ++ -- += -= *= /= %= &= |= ^= <<= >>=
+isop2_: st p2_
+        ld p2_
+        pushi 3D3D
+        eq
+        jnz i2y
+        ld p2_
+        pushi 213D
+        eq
+        jnz i2y
+        ld p2_
+        pushi 3E3D
+        eq
+        jnz i2y
+        ld p2_
+        pushi 3C3D
+        eq
+        jnz i2y
+        ld p2_
+        pushi 3C3C
+        eq
+        jnz i2y
+        ld p2_
+        pushi 3E3E
+        eq
+        jnz i2y
+        ld p2_
+        pushi 2626
+        eq
+        jnz i2y
+        ld p2_
+        pushi 7C7C
+        eq
+        jnz i2y
+        ld p2_
+        pushi 2B2B
+        eq
+        jnz i2y
+        ld p2_
+        pushi 2D2D
+        eq
+        jnz i2y
+        pushb 0
+        ret
+i2y:    pushb 1
+        ret
+
+; kwid_: слово [ts_,sc_) -> id ключа (0=нет) — сравнение по тексту
+; ids: 1fn 2var 3const 4if 5else 6while 7for 8do 9switch 10case
+;      11default 12return 13break 14continue 15byte 16prn 17pint
+;      18alloc 19fread 20fwrite 21exit 22sys 23main
+kwid_:  ld ts_
+        ld sc_
+        ld ts_
+        sub
+        st kl_
+        ; 2 буквы
+        ld kl_
+        pushb 2
+        eq
+        jz kw3
+        pushd kw2t
+        call kwm_
+        ret
+kw3:    ld kl_
+        pushb 3
+        eq
+        jz kw4
+        pushd kw3t
+        call kwm_
+        ret
+kw4:    ld kl_
+        pushb 4
+        eq
+        jz kw5
+        pushd kw4t
+        call kwm_
+        ret
+kw5:    ld kl_
+        pushb 5
+        eq
+        jz kw6
+        pushd kw5t
+        call kwm_
+        ret
+kw6:    ld kl_
+        pushb 6
+        eq
+        jz kw7
+        pushd kw6t
+        call kwm_
+        ret
+kw7:    ld kl_
+        pushb 7
+        eq
+        jz kw8
+        pushd kw7t
+        call kwm_
+        ret
+kw8:    ld kl_
+        pushb 8
+        eq
+        jz kw0
+        pushd kw8t
+        call kwm_
+        ret
+kw0:    pushb 0
+        ret
+
+; kwm_(tbl): проверить слово против таблицы записей {len,id,str..}
+; возвращает id или 0
+kwm_:   st kwt_
+kwml:   ld kwt_
+        ld8
+        st kwl_
+        ld kwl_
+        jz kwmn
+        ld kwt_
+        ld8
+        ld kl_
+        ne
+        jnz kwmx
+        ; длина совпала - сравнить байты
+        ld ts_
+        ld kwt_
+        pushb 2
+        add
+        ld kwl_
+        call seq_
+        jz kwmx
+        ld kwt_
+        pushb 1
+        add
+        ld8
+        ret
+kwmx:   kwt_ = kwt_ + #2 + kwl_
+        goto kwml
+kwmn:   pushb 0
+        ret
+
+; seq_(a,b,n): побайтовое сравнение -> флаг
+seq_:   st sqn_
+        st sqb_
+        st sqa_
+        pushb 0
+        st sqi_
+sq_:    ld sqi_
+        ld sqn_
+        ge
+        jnz sqy
+        ld sqa_
+        ld sqi_
+        add
+        ld8
+        st t
+        ld sqb_
+        ld sqi_
+        add
+        ld8
+        ld t
+        ne
+        jnz sqn
+        sqi_ = sqi_ + #1
+        goto sq_
+sqy:    pushb 1
+        ret
+sqn:    pushb 0
+        ret
+
+; ================= emit =================
+; eo(c): байт в obuf
+eo:     st t
+        ld op
+        pushi 200000
+        ge
+        jz eo_ok
+        pushi 94
+        sys 00
+eo_ok:  ld obuf
+        ld op
+        add
+        ld t
+        swap
+        st8
+        op = op + #1
+        ret
+
+; ew(ptr,len): байты в obuf
+ew:     st ewl_
+        st ewp_
+        pushb 0
+        st ewi_
+ewl:    ld ewi_
+        ld ewl_
+        ge
+        jnz ewd
+        ld ewp_
+        ld ewi_
+        add
+        ld8
+        call eo
+        ewi_ = ewi_ + #1
+        goto ewl
+ewd:    ret
+
+; es(str) — та же ew (ptr,len на стеке)
+; ei(v): десятичное число в obuf (через ebuf temp)
+ei:     st ev_
+        ld ev_
+        pushi 0
+        lt
+        jz ei_pos
+        pushb 2D
+        call eo
+        ld ev_
+        neg
+        st ev_
+ei_pos: ld ebuf
+        pushb 20
+        add
+        st eip_
+        ld eip_
+        st eis_
+eid:    ld ev_
+        pushb A
+        mod
+        pushb 30
+        add
+        st t
+        eip_ = eip_ - #1
+        ld eip_
+        ld t
+        swap
+        st8
+        ld ev_
+        pushb A
+        div
+        st ev_
+        ld ev_
+        jnz eid
+        ld eip_
+        ld eis_
+        ld eip_
+        sub
+        call ew
+        ret
+
+; ehex8(v): 8 hex цифр (для enter-патча)
+ehex8:  st ev_
+        pushb 1C
+        st ehi_
+ehl:    ld ev_
+        ld ehi_
+        shr
+        pushb F
+        and
+        dup
+        pushb A
+        lt
+        jz eh9
+        pushb 30
+        add
+        goto ehw
+eh9:    pushb 57
+        add
+ehw:    call eo
+        ehi_ = ehi_ - #4
+        ld ehi_
+        pushi 0
+        ge
+        jnz ehl
+        ret
+
+; ehexn(v,sh): hex цифры со сдвига sh (шаг 4) — v на стеке первым
+ehexn:  st ehi_
+        st ev_
+ehl2:   ld ev_
+        ld ehi_
+        shr
+        pushb F
+        and
+        dup
+        pushb A
+        lt
+        jz eh92
+        pushb 30
+        add
+        goto ehw2
+eh92:   pushb 57
+        add
+ehw2:   call eo
+        ehi_ = ehi_ - #4
+        ld ehi_
+        pushi 0
+        ge
+        jnz ehl2
+        ret
+; es_(ptr,len) = ew
+; eopc(ptr,len): "        " + op + "\n"
+eopc:   st eol_
+        st eop_
+        pushd spc
+        pushb 8
+        call ew
+        ld eop_
+        ld eol_
+        call ew
+        ret
+
+; eins(ptr,len): eind + текст (без \n)
+eins:   st eol_
+        st eop_
+        pushd spc
+        pushb 8
+        call ew
+        ld eop_
+        ld eol_
+        call ew
+        ret
+
+; ejmp(ptr,len,label): eins + " L" + ei + "\n"
+ejmp:   st ejn_
+        call eins
+        pushb 20
+        call eo
+        pushb 4C
+        call eo
+        ld ejn_
+        call ei
+        ret
+
+; elab(n): "\nLn:\n"
+elab:   st ejn_
+        pushb 0A
+        call eo
+        pushb 4C
+        call eo
+        ld ejn_
+        call ei
+        pushb 3A
+        call eo
+        pushb 0A
+        call eo
+        ret
+
+; ================= токен-доступ =================
+; tc_ - текущий токен. поля: type@0,ptr@8,len@16
+cT_:    ld tc_
+        ld64
+        ret
+cP_:    ld tc_
+        pushb 8
+        add
+        ld64
+        ret
+cL_:    ld tc_
+        pushb 10
+        add
+        ld64
+        ret
+adv:    tc_ = tc_ + #18
+        ; сторож: ушёл за конец токенов -> выход 99 (не краш)
+        ld tc_
+        ld tp_
+        lt
+        jnz adv_ok
+        pushi 99
+        sys 00
+adv_ok: ret
+pk_:    ld tc_
+        pushb 18
+        add
+        ld64
+        ret
+
+; isK(id): текущий - ключ id ?
+isK:    st t
+        call cT_
+        pushb 4
+        ne
+        jnz isK0
+        call cL_
+        ld t
+        eq
+        ret
+isK0:   pushb 0
+        ret
+
+err:    ld tc_
+        sys 02
+        pushd spc
+        pushi 1
+        sys 01
+        ld tc_
+        sys 02
+        pushd spc
+        pushi 1
+        sys 01
+        ld tbuf
+        sys 02
+        pushd spc
+        pushi 1
+        sys 01
+        ld tp_
+        sys 02
+        pushd spc
+        pushi 1
+        sys 01
+        ld tc_
+        ld tbuf
+        sub
+        pushb 24
+        div
+        sys 02
+        pushd spc
+        pushi 1
+        sys 01
+        ; текст токена
+        call cP_
+        call cL_
+        sys 01
+        pushd spc
+        pushi 1
+        sys 01
+        pushd spc
+        pushi 1
+        sys 01
+        call cP_
+        ld fptr
+        sub
+        sys 02
+        pushd spc
+        pushi 1
+        sys 01
+        call cT_
+        sys 02
+        pushd spc
+        pushi 1
+        sys 01
+        call cL_
+        sys 02
+        pushd spc
+        pushi 1
+        sys 01
+        pushb 7
+        sys 00
+
+brk_err: pushb 9
+        sys 00
+
+; expect(type): cT==type ? adv : err
+expect: st t
+        call cT_
+        ld t
+        ne
+        jnz err
+        call adv
+        ret
+
+; nval(ptr,len): число из текста (dec, 0x-hex, 'c')
+nval:   st nvl_
+        st nvp_
+        ld nvp_
+        ld8
+        pushb 27
+        ne
+        jnz nv_c
+        ; 'x'/'xy'/'xyz'/'wxyz' -> packed big-endian
+        pushb 0
+        st nvv_
+        nvp_ = nvp_ + #1
+        nvl_ = nvl_ - #2
+nvcl:   ld nvl_
+        jz nvcd
+        ld nvv_
+        pushb 8
+        shl
+        ld nvp_
+        ld8
+        or
+        st nvv_
+        nvp_ = nvp_ + #1
+        nvl_ = nvl_ - #1
+        goto nvcl
+nvcd:   ld nvv_
+        ret
+nv_c:   ld nvl_
+        pushb 2
+        gt
+        jz nvdec
+        ld nvp_
+        ld8
+        pushb 30
+        ne
+        jnz nvdec         ; s[0]!='0' -> decimal
+        ld nvp_
+        pushb 1
+        add
+        ld8
+        pushb 78
+        ne
+        jnz nvdec         ; s[1]!='x' -> decimal
+        nvp_ = nvp_ + #2  ; "0x" -> hex
+        nvl_ = nvl_ - #2
+        pushb 0
+        st nvv_
+nvhl:   ld nvl_
+        jz nvd
+        ld nvp_
+        ld8
+        st t
+        ld t
+        pushb 61
+        ge
+        jz hvA
+        ld t
+        pushb 57
+        sub
+        goto hvA2
+hvA:    ld t
+        pushb 41
+        ge
+        jz hvD
+        ld t
+        pushb 37
+        sub
+        goto hvA2
+hvD:    ld t
+        pushb 30
+        sub
+hvA2:   st t
+        nvv_ = nvv_ * #10 + t
+        nvp_ = nvp_ + #1
+        nvl_ = nvl_ - #1
+        goto nvhl
+nvd:    ld nvv_
+        ret
+nvdec:  pushb 0
+        st nvv_
+nvdl:   ld nvl_
+        jz nvd2
+        ld nvp_
+        ld8
+        pushb 30
+        sub
+        st t
+        nvv_ = nvv_ * #A + t
+        nvp_ = nvp_ + #1
+        nvl_ = nvl_ - #1
+        goto nvdl
+nvd2:   ld nvv_
+        ret
+
+; ================= sym tables =================
+; запись {ptr,len,val}=24B
+; sfind(ptr,len,base,end) -> entry|0
+sfind:  st sfe_
+        st sft_
+        st sfl_
+        st sfp_
+sfl:    ld sft_
+        ld sfe_
+        ge
+        jnz sfn
+        ld sft_
+        pushb 8
+        add
+        ld64
+        ld sfl_
+        ne
+        jnz sfc
+        ld sft_
+        ld64
+        ld sfp_
+        ld sfl_
+        call seq_
+        jz sfc
+        ld sft_
+        ret
+sfc:    sft_ = sft_ + #18
+        goto sfl
+sfn:    pushb 0
+        ret
+
+; finds: текущий токен -> entry|0
+; поиск локальной переменной по имени токена
+lfind:  
+        ; call = инструкция вызова подпрограммы в vm nbyte (опкод)
+        call cP_ ; вызвать подпрограмму текущего токена (current pointer)
+
+        call cL_ ; вызвать подпрограмму текущей длины токена (current length)
+
+        ; загрузить значение переменной loca на стек
+        ld loca
+
+        ; положить на стек адрес ячейки lop (&lop) (положить адрес data-секции по смещению lop)
+        pushd lop
+
+        ; разыменование указателя (читает 8байт из памяти по адресу с вершины стека)
+        ; в данном случае разыменовываем &lop
+        ld64
+        ; опять загружаем значение переменной loca на стек
+        ld loca
+        ; складываем loca(База) + [lop]
+        add
+
+        ; вызываем подпрограмму поиска по таблице имён (symbol-find)
+        ; гоняется по записям {ptr, len, val} и ищет первую,
+        ; у которой ptr,len равны имени токена
+        call sfind
+
+        ; возврат из подпрограммы (0x24). Продолжает выполнение
+        ; с того места, откуда был call
+        ret
+afind:  call cP_
+        call cL_
+        ld argt
+        pushd aop
+        ld64
+        ld argt
+        add
+        call sfind
+        ret
+gfind:  call cP_
+        call cL_
+        ld gtab
+        pushd gop
+        ld64
+        ld gtab
+        add
+        call sfind
+        ret
+cfind:  call cP_
+        call cL_
+        ld ctab
+        pushd cop
+        ld64
+        ld ctab
+        add
+        call sfind
+        ret
+
+; sadd4(ptr,len,val,endvar): запись по [endvar], endvar += 24
+sadd:   st sda_
+        st sab_
+        st sav_
+        st sal_
+        st saf_
+        ld sda_
+        ld64
+        ld sab_
+        add
+        st sap_
+        ; bound: off+24 <= 80000
+        ld sap_
+        ld sab_
+        sub
+        pushi 80000
+        ge
+        jz sad_ok
+        pushi 95
+        sys 00
+sad_ok: ld sap_
+        ld saf_
+        swap
+        st64
+        ld sap_
+        pushb 8
+        add
+        ld sal_
+        swap
+        st64
+        ld sap_
+        pushb 10
+        add
+        ld sav_
+        swap
+        st64
+        ld sap_
+        ld sab_
+        sub
+        pushb 18
+        add
+        st sap_
+        ld sda_
+        ld sap_
+        swap
+        st64
+        ret
+
+; ================= кодоген-обёртки =================
+; epushd(ptr,len): "        pushd <txt>\n"
+epushd: st etl_
+        st etp_
+        pushd w_pushd
+        pushb 5
+        call eins
+        pushb 20
+        call eo
+        ld etp_
+        ld etl_
+        call ew
+        ret
+
+; ecall(ptr,len): "        call <txt>\n"
+ecall:  st etl_
+        st etp_
+        pushd w_call
+        pushb 4
+        call eins
+        pushb 20
+        call eo
+        ld etp_
+        ld etl_
+        call ew
+        ret
+
+; eldf/estf/eleave(v) — операнд hex8 (imm32, знак через FFFF...)
+eldf:   st etv_
+        pushd w_ldf
+        pushb 3
+        call eins
+        pushb 20
+        call eo
+        ld etv_
+        pushb 1C
+        call ehexn
+        ret
+estf:   st etv_
+        pushd w_stf
+        pushb 3
+        call eins
+        pushb 20
+        call eo
+        ld etv_
+        pushb 1C
+        call ehexn
+        ret
+eleave: st etv_
+        pushd w_leave
+        pushb 5
+        call eins
+        pushb 20
+        call eo
+        ld etv_
+        pushb 1C
+        call ehexn
+        ret
+epushi: st etv_
+        pushd w_pushi
+        pushb 5
+        call eins
+        pushb 20
+        call eo
+        ld etv_
+        pushb 3C
+        call ehexn
+        ret
+epushb: st etv_
+        pushd w_pushb
+        pushb 5
+        call eins
+        pushb 20
+        call eo
+        ld etv_
+        pushb 4
+        call ehexn
+        ret
+esys:   st etv_
+        pushd w_sys
+        pushb 3
+        call eins
+        pushb 20
+        call eo
+        ld etv_
+        pushb 4
+        call ehexn
+        ret
+; ebin(type): опкод по таблице btab {type:dq, chars:dq}
+ebin:   st ebt_
+        pushd btab
+        st ebp_
+ebinl:  ld ebp_
+        ld64
+        st t
+        ld t
+        jz ebnx
+        ld t
+        ld ebt_
+        eq
+        jz ebnn
+        ; нашли: "        " + байты символов + "\n"
+        pushd spc
+        pushb 8
+        call ew
+        pushb 0
+        st ebi_
+ebnw:   ld ebi_
+        pushb 8
+        ge
+        jnz ebnd
+        ld ebp_
+        pushb 8
+        add
+        ld ebi_
+        add
+        ld8
+        st t
+        ld t
+        jz ebnd
+        ld t
+        call eo
+        ebi_ = ebi_ + #1
+        goto ebnw
+ebnd:   pushb 0A
+        ret
+ebnn:   ebp_ = ebp_ + #10
+        goto ebinl
+ebnx:   goto err
+
+; ================= парсер =================
+parse:
+pal:    call cT_
+        jz pad
+        pushb 1
+        call isK
+        jnz pan_fn
+        pushb 2
+        call isK
+        jnz pan_var
+        pushb 3
+        call isK
+        jnz pan_cst
+        goto err
+pan_fn: call pfn
+        goto pal
+pan_var: call pgvar
+        goto pal
+pan_cst: call pconst
+        goto pal
+pad:    ret
+
+; ---- const NAME = NUM ; ----
+pconst: call adv
+        call cP_
+        st np_
+        call cL_
+        st nl2_
+        call adv
+        pushb 3D
+        call expect
+        call cP_
+        call cL_
+        call nval
+        st pcv_
+        ld np_
+        ld nl2_
+        ld pcv_
+        ld ctab
+        pushd cop
+        call sadd
+        call adv
+        pushb 3B
+        call expect
+        ret
+; ---- var name [формы] ; — глобальная, эмитит в dobuf ----
+pgvar:  call adv
+        call cP_
+        st np_
+        call cL_
+        st nl2_
+        pushb 0
+        st pgf_           ; 0=скаляр
+        ; emit "name: " в dobuf
+        ld np_
+        ld nl2_
+        call dew
+        pushb 3A
+        call deo
+        pushb 20
+        call deo
+        call adv          ; после имени
+        call cT_
+        pushb 3D          ; '='
+        eq
+        jz pgv_arr
+        call adv          ; значение или строка
+        call cT_
+        pushb 3           ; токен-строка?
+        eq
+        jz pgv_num
+        ; var s = "str" → db байты
+        pushb 3
+        st pgf_
+        pushd w_db
+        pushb 2
+        call dew
+        pushb 20
+        call deo
+        call cP_
+        call cL_
+        call dstr
+        pushb 30
+        call deo
+        pushb 30
+        call deo
+        pushb 0A
+        call deo
+        call adv
+        goto pgv_end
+pgv_num: call cP_
+        call cL_
+        call nval
+        st pgv_
+        pushd w_dq
+        pushb 2
+        call dew
+        pushb 20
+        call deo
+        ld pgv_
+        call dei
+        pushb 0A
+        call deo
+        call adv
+        goto pgv_end
+pgv_arr: call cT_
+        pushb 5B          ; '['
+        eq
+        jz pgv_plain
+        call adv          ; N
+        call cP_
+        call cL_
+        call nval
+        st pgv_
+        call adv          ; ']'
+        pushb 5D
+        call expect
+        pushb F           ; kw15 byte
+        call isK
+        jz pgv_w
+        pushb 2
+        st pgf_
+        pushd w_db
+        pushb 2
+        call dew
+        pushb 20
+        call deo
+pgv_b:  ld pgv_
+        jz pgv_be
+        pushb 30
+        call deo
+        pushb 20
+        call deo
+        pgv_ = pgv_ - #1
+        goto pgv_b
+pgv_be: pushb 0A
+        call deo
+        call adv
+        goto pgv_end
+pgv_w:  pushb 1
+        st pgf_
+        pushd w_dq
+        pushb 2
+        call dew
+        pushb 20
+        call deo
+pgv_wl: ld pgv_
+        jz pgv_we
+        pushb 30
+        call deo
+        pushb 20
+        call deo
+        pgv_ = pgv_ - #1
+        goto pgv_wl
+pgv_we: pushb 0A
+        call deo
+        goto pgv_end
+pgv_plain:
+        pushd w_dq
+        pushb 2
+        call dew
+        pushd w_zln
+        pushb 3
+        call dew          ; " 0\n"
+pgv_end: pushb 3B
+        call expect
+        ld np_
+        ld nl2_
+        ld pgf_
+        ld gtab
+        pushd gop
+        call sadd
+        ret
+
+; ---- fn NAME (args) { body } ----
+pfn:    call adv
+        call cP_
+        st np_
+        call cL_
+        st nl2_
+        ld np_
+        pushd w_main
+        ld nl2_
+        call seq_
+        st ismain
+        ; emit "\nname:\n"
+        pushb 0A
+        call eo
+        ld np_
+        ld nl2_
+        call ew
+        pushb 3A
+        call eo
+        call adv          ; name
+        pushb 28
+        call expect       ; '('
+        pushi 0
+        st aop
+        pushi 0
+        st nargs
+        pushi 0
+        st aj_
+pfpar:  call cT_
+        pushb 1
+        ne
+        jnz pfpend
+        call cP_
+        call cL_
+        ld aj_
+        ld argt
+        pushd aop
+        call sadd
+        aj_ = aj_ + #1
+        nargs = nargs + #1
+        call adv
+        call cT_
+        pushb 2C
+        eq
+        jz pfpend
+        call adv
+        goto pfpar
+pfpend: pushb 29
+        call expect
+        pushb 7B
+        call expect
+        pushi 0
+        st lop
+        pushi 0
+        st nl_
+        pushd w_enter
+        pushb 5
+        call eins
+        pushb 20
+        call eo
+        ld op
+        st entp_
+        pushi 0
+        call ehex8
+pfb:    call cT_
+        pushb 7D
+        eq
+        jnz pfbd
+        call pstmt
+        goto pfb
+pfbd:   call adv
+        ld ismain
+        jz pf_ret
+        pushd w_halt
+        pushb 4
+        call eopc
+        goto pf_patch
+pf_ret: ld nargs
+        jz pf_r0
+        ld nargs
+        pushb 1
+        sub
+        pushb 8
+        mul
+        call eleave
+        goto pf_rt
+pf_r0:  pushi FFFFFFFFFFFFFFF8
+        call eleave
+pf_rt:  pushd w_ret
+        pushb 3
+        call eopc
+pf_patch:
+        ld op
+        st sav_o
+        ld entp_
+        st op
+        ld nl_
+        pushb 8
+        mul
+        call ehex8
+        ld sav_o
+        st op
+        ret
+
+; ================= стейтменты =================
+pstmt:  call cT_
+        pushb 7B          ; '{'
+        eq
+        jnz pblock
+        pushb 4
+        call isK
+        jnz pif
+        pushb 6
+        call isK
+        jnz pwhile
+        pushb 7
+        call isK
+        jnz pfor
+        pushb 8
+        call isK
+        jnz pdo
+        pushb 9
+        call isK
+        jnz pswitch
+        pushb C
+        call isK
+        jnz preturn
+        pushb D
+        call isK
+        jnz pbrk
+        pushb E
+        call isK
+        jnz pcont
+        pushb 2
+        call isK
+        jnz plvar
+        pushb 19
+        call isK
+        jnz pgoto
+        ; метка: id ':'
+        call cT_
+        pushb 1
+        eq
+        jz ps_px
+        call pk_
+        pushb 3A
+        eq
+        jnz plab
+ps_px:  call pestx
+        pushb 3B
+        call expect
+        ret
+
+; метка: "name:" в obuf (без отступа)
+plab:   pushb 0A
+        call eo
+        call cP_
+        call cL_
+        call ew
+        pushb 3A
+        call eo
+        pushb 0A
+        call eo
+        call adv          ; id
+        call adv          ; ':'
+        ret
+
+; goto name; -> "        jmp name\n"
+pgoto:  call adv          ; 'goto'
+        pushd w_jmp
+        pushb 3
+        call eins
+        pushb 20
+        call eo
+        call cP_
+        call cL_
+        call ew
+        pushb 0A
+        call eo
+        call adv          ; name
+        pushb 3B
+        call expect
+        ret
+
+pblock: call adv
+pbl:    call cT_
+        pushb 7D
+        eq
+        jnz pbld
+        call pstmt
+        goto pbl
+pbld:   call adv
+        ret
+
+; ---- стек loop-меток ----
+; lbpush: записать {wx_,wc_,wl_,slen_} в brks[brkd], brkd++ (запись 32 байта)
+lbpush: ld brkd
+        pushi 64
+        ge
+        jnz brk_err
+        ld brkd
+        pushb 20
+        mul
+        pushd brks
+        add
+        st t
+        ld t
+        ld wx_
+        swap
+        st64
+        ld t
+        pushb 8
+        add
+        ld wc_
+        swap
+        st64
+        ld t
+        pushb 10
+        add
+        ld wl_
+        swap
+        st64
+        ld t
+        pushb 18
+        add
+        ld slen_
+        swap
+        st64
+        brkd = brkd + #1
+        ret
+; lbrst: восстановить wx_/wc_/wl_/slen_ из brks[brkd-1] (после вложенного pblock)
+lbrst:  ld brkd
+        jz brk_err
+        ld brkd
+        pushb 1
+        sub
+        pushb 20
+        mul
+        pushd brks
+        add
+        st t
+        ld t
+        ld64
+        st wx_
+        ld t
+        pushb 8
+        add
+        ld64
+        st wc_
+        ld t
+        pushb 10
+        add
+        ld64
+        st wl_
+        ld t
+        pushb 18
+        add
+        ld64
+        st slen_
+        ret
+
+; ---- if c {A} [else {B}] ----
+pif:    call adv
+        call pexpr
+        ld nlbl
+        st if1_
+        nlbl = nlbl + #1
+        pushd w_jz
+        pushb 2
+        ld if1_
+        call ejmp         ; jz L1
+        ld if1_
+        call qs_push      ; сохранить метку if (вложенные pif затирают if1_)
+        call pblock
+        call qs_pop
+        st if1_
+        pushb 5
+        call isK
+        jz pife
+        call adv
+        ld nlbl
+        st if2_
+        nlbl = nlbl + #1
+        pushd w_jmp
+        pushb 3
+        ld if2_
+        call ejmp
+        ld if1_
+        call elab
+        ld if2_
+        call qs_push
+        call pblock
+        call qs_pop
+        st if2_
+        ld if2_
+        call elab
+        ret
+pife:   ld if1_
+        call elab
+        ret
+
+; ---- while c {A} ----
+pwhile: call adv
+        ld nlbl
+        st wl_
+        nlbl = nlbl + #1
+        ld nlbl
+        st wx_
+        nlbl = nlbl + #1
+        ld wl_
+        call elab         ; Lw:
+        call pexpr
+        pushd w_jz
+        pushb 2
+        ld wx_
+        call ejmp         ; jz Lx
+        ; brk/cnt стек (while: continue = голова цикла Lw)
+        ld wl_
+        st wc_
+        call lbpush
+        call pblock
+        call lbrst
+        pushd w_jmp
+        pushb 3
+        ld wl_
+        call ejmp
+        ld wx_
+        call elab
+        brkd = brkd - #1
+        ret
+
+; ---- for (init;cond;step) {A} ----
+pfor:   call adv
+        pushb 28
+        call expect
+        call cT_
+        pushb 3B
+        eq
+        jz pf_init
+        call adv
+        goto pf_c0
+pf_init: call pstmt
+pf_c0:  ld nlbl
+        st wl_
+        nlbl = nlbl + #1
+        ld nlbl
+        st wx_
+        nlbl = nlbl + #1
+        ld nlbl
+        st wc_
+        nlbl = nlbl + #1
+        ld wl_
+        call elab         ; Lw:
+        call cT_
+        pushb 3B
+        eq
+        jnz pf_cnd
+        call pexpr
+        pushd w_jz
+        pushb 2
+        ld wx_
+        call ejmp
+pf_cnd: pushb 3B
+        call expect
+        ; step → sbuf
+        ld obuf
+        st svob_
+        ld op
+        st svop_
+        pushd sbuf
+        ld brkd
+        pushi 80
+        mul
+        add
+        st obuf
+        pushi 0
+        st op
+        call cT_
+        pushb 29
+        eq
+        jnz pf_stp
+        call pestx
+pf_stp: pushb 29
+        call expect
+        ld op
+        st slen_
+        ld svob_
+        st obuf
+        ld svop_
+        st op
+        ; push brk/cnt
+        call lbpush
+        call pblock
+        call lbrst
+        ld wc_
+        call elab         ; Lc:
+        pushd sbuf
+        ld brkd
+        pushb 1
+        sub
+        pushi 80
+        mul
+        add
+        ld slen_
+        call ew           ; step-код
+        pushd w_jmp
+        pushb 3
+        ld wl_
+        call ejmp
+        ld wx_
+        call elab
+        brkd = brkd - #1
+        ret
+
+; ---- do {A} while c ; ----
+pdo:    call adv
+        ld nlbl
+        st wl_
+        nlbl = nlbl + #1
+        ld nlbl
+        st wx_
+        nlbl = nlbl + #1
+        ld nlbl
+        st wc_
+        nlbl = nlbl + #1
+        ld wl_
+        call elab
+        ; push brk/cnt
+        call lbpush
+        call pblock
+        call lbrst
+        ld wc_
+        call elab
+        pushb 6
+        call isK
+        jz err
+        call adv
+        call pexpr
+        pushd w_jnz
+        pushb 3
+        ld wl_
+        call ejmp
+        pushb 3B
+        call expect
+        ld wx_
+        call elab
+        brkd = brkd - #1
+        ret
+
+; ---- switch e { case K: s* ... default: s* } ----
+pswitch: call adv
+        call pexpr
+        ; выделим слот под значение
+        nl_ = nl_ + #1
+        ld nl_
+        pushb 8
+        mul
+        neg
+        st swl_
+        ld swl_
+        call estf         ; stf swl
+        pushb 7B
+        call expect
+        ld nlbl
+        st wx_
+        nlbl = nlbl + #1
+        ; switch наследует continue-target родителя (если есть)
+        ld brkd
+        jz psw_cz
+        ld brkd
+        pushb 1
+        sub
+        pushb 20
+        mul
+        pushb 8
+        add
+        pushd brks
+        add
+        ld64
+        st wc_
+        goto psw_pb
+psw_cz: pushb 0
+        st wc_
+psw_pb: call lbpush
+psw_l:  call cT_
+        pushb 7D          ; '}'
+        eq
+        jnz psw_d
+        pushb A           ; case
+        call isK
+        jz psw_df
+        call adv
+        call cP_
+        call cL_
+        call nval         ; константа case
+        st swk_
+        call adv          ; число
+        pushb 3A          ; ':'
+        call expect
+        ; emit: ldf swl; pushi K; eq; jz Ln
+        ld swl_
+        call eldf
+        ld swk_
+        call epushi
+        pushd w_eq
+        pushb 2
+        call eopc
+        ld nlbl
+        st swn_
+        nlbl = nlbl + #1
+        pushd w_jz
+        pushb 2
+        ld swn_
+        call ejmp
+        ; тело до следующего case/default/'}
+psw_b:  call cT_
+        pushb 7D
+        eq
+        jnz psw_n
+        pushb A
+        call isK
+        jnz psw_n
+        pushb B
+        call isK
+        jnz psw_n
+        call pstmt
+        goto psw_b
+psw_n:  ld swn_
+        call elab
+        goto psw_l
+psw_df: pushb B           ; default
+        call isK
+        jz err
+        call adv
+        pushb 3A
+        call expect
+        ld nlbl
+        st swn_
+        nlbl = nlbl + #1
+        goto psw_b
+psw_d:  call adv
+        call lbrst
+        ld wx_
+        call elab
+        brkd = brkd - #1
+        ret
+
+; ---- return [e] ; ----
+preturn: call adv
+        call cT_
+        pushb 3B
+        eq
+        jz pr_e
+        ; void return
+        ld ismain
+        jz pr_v
+        pushd w_halt
+        pushb 4
+        call eopc
+        goto pr_s
+pr_v:   ld nargs
+        jz pr_v0
+        ld nargs
+        pushb 1
+        sub
+        pushb 8
+        mul
+        call eleave
+        goto pr_v2
+pr_v0:  pushi FFFFFFFFFFFFFFF8
+        call eleave
+pr_v2:  pushd w_ret
+        pushb 3
+        call eopc
+pr_s:   pushb 3B
+        call expect
+        ret
+pr_e:   call pexpr
+        ld ismain
+        jz pr_r
+        pushb 0
+        call esys
+        goto pr_s
+pr_r:   ld nargs
+        jz pr_r0
+        ld nargs
+        pushb 1
+        sub
+        pushb 8
+        mul
+        st prsq_
+        goto pr_r2
+pr_r0:  pushi FFFFFFFFFFFFFFF8
+        st prsq_
+pr_r2:  ld prsq_
+        call estf
+        ld prsq_
+        call eleave
+        pushd w_ret
+        pushb 3
+        call eopc
+        goto pr_s
+
+; ---- break ; / continue ; ----
+pbrk:   call adv
+        pushd w_jmp
+        pushb 3
+        ld brkd
+        pushb 1
+        sub
+        pushb 20
+        mul
+        pushd brks
+        add
+        ld64
+        call ejmp
+        pushb 3B
+        call expect
+        ret
+pcont:  call adv
+        pushd w_jmp
+        pushb 3
+        ld brkd
+        pushb 1
+        sub
+        pushb 20
+        mul
+        pushb 8
+        add
+        pushd brks
+        add
+        ld64
+        call ejmp
+        pushb 3B
+        call expect
+        ret
+
+; ---- var x = e ; (локальная) ----
+plvar:  call adv
+        nl_ = nl_ + #1
+        ld nl_
+        pushb 8
+        mul
+        neg
+        st lvd_
+        call cP_
+        call cL_
+        ld lvd_
+        ld loca
+        pushd lop
+        call sadd
+        call adv          ; имя
+        call cT_
+        pushb 3D          ; '='
+        ne
+        jnz plv0
+        call adv
+        call pexpr
+        goto plv_st
+plv0:   pushi 0
+        call epushi
+plv_st: ld lvd_
+        call estf
+        pushb 3B
+        call expect
+        ret
+
+; ---- выражение-стейтмент (без ';' — pestx) ----
+pestx:  call cT_
+        pushb 1           ; id
+        eq
+        jz px_deref
+        call pk_
+        pushb 3D          ; '='
+        eq
+        jnz passign
+        call pk_
+        pushb 5B          ; '['
+        eq
+        jnz parr_as
+        call pk_
+        pushi 2B2B        ; '++'
+        eq
+        jnz px_inc
+        call pk_
+        pushi 2D2D        ; '--'
+        eq
+        jnz px_dec
+        ; прочее выражение → pexpr + pop
+        call pexpr
+        pushd w_pop
+        pushb 3
+        call eopc
+        ret
+px_inc: pushb 1
+        call pincd
+        call adv
+        call adv
+        ret
+px_dec: pushi FFFFFFFFFFFFFFFF
+        call pincd
+        call adv
+        call adv
+        ret
+px_deref:
+        call cT_
+        pushb 2A          ; '*'
+        eq
+        jnz pdref
+        call pexpr
+        pushd w_pop
+        pushb 3
+        call eopc
+        ret
+pdref:  call adv          ; '*'
+        call lunary       ; указатель-выражение
+        pushb 3D
+        call expect
+        call pexpr
+        pushd w_swap      ; [ptr,val] -> [val,ptr]
+        pushb 4
+        call eopc
+        pushd w_st64
+        pushb 4
+        call eopc
+        ret
+
+; x = e — cur=id, следующий '='
+passign: call lfind
+        st t
+        ld t
+        jz pa_arg
+        ld t
+        pushb 10
+        add
+        ld64
+        st asd_
+        pushb 1
+        st asm_
+        goto pa_go
+pa_arg: call afind
+        st t
+        ld t
+        jz pa_glb
+        ld t
+        pushb 10
+        add
+        ld64
+        st t
+        ld nargs
+        pushb 1
+        sub
+        ld t
+        sub
+        pushb 8
+        mul
+        st asd_
+        pushb 1
+        st asm_
+        goto pa_go
+pa_glb: call gfind
+        st t
+        ld t
+        jz err
+        pushb 2
+        st asm_
+        call cP_
+        call cL_
+        call epushd       ; pushd g
+pa_go:  call adv          ; имя
+        call adv          ; '='
+        call pexpr
+        ld asm_
+        pushb 1
+        eq
+        jz pa_st64
+        ld asd_
+        call estf
+        ret
+pa_st64: pushd w_swap      ; [addr,val] -> [val,addr]
+        pushb 4
+        call eopc
+        pushd w_st64
+        pushb 4
+        call eopc
+        ret
+
+; a[i] = e — cur=id, следующий '['
+; порядок: локальная (ldf → qword-ptr) -> аргумент -> глобальная.
+; локальные/аргументы — всегда qword-индекс (st64, *8): они хранят
+; указатель. Байтовые сторы на них — через poke8 в исходнике.
+parr_as: call lfind
+        st t
+        ld t
+        jz parr_a
+        ld t
+        pushb 10
+        add
+        ld64
+        call eldf         ; [base] — указатель из локали
+        pushb 1
+        st agt_
+        goto parr_i
+parr_a: call afind
+        st t
+        ld t
+        jz parr_g
+        ld t
+        pushb 10
+        add
+        ld64
+        st t
+        ld nargs
+        pushb 1
+        sub
+        ld t
+        sub
+        pushb 8
+        mul
+        call eldf         ; [base] — указатель из аргумента
+        pushb 1
+        st agt_
+        goto parr_i
+parr_g: call gfind
+        st t
+        ld t
+        jz err
+        ld t
+        pushb 10
+        add
+        ld64
+        st agt_          ; тип: 1=word,2=byte,3=str(байт),0=скаляр-ptr
+        call cP_
+        call cL_
+        call epushd       ; pushd a — адрес
+        ld agt_
+        jnz parr_i
+        ; скаляр-глобал хранит указатель: ld64 + qword-путь
+        pushd w_ld64
+        pushb 4
+        call eopc
+        pushb 1
+        st agt_
+parr_i: call adv          ; '['
+        call adv
+        call pexpr        ; i
+        pushb 5D
+        call expect
+        ld agt_
+        pushb 1
+        eq
+        jz parr_n
+        pushi 8
+        call epushi
+        pushd w_mul
+        pushb 3
+        call eopc
+parr_n: pushd w_add
+        pushb 3
+        call eopc
+        pushb 3D
+        call expect
+        call pexpr
+        ld agt_
+        pushb 1
+        eq
+        jnz parr_w
+        pushd w_swap      ; [addr,val] -> [val,addr]
+        pushb 4
+        call eopc
+        pushd w_st8
+        pushb 3
+        call eopc
+        ret
+parr_w: pushd w_swap      ; [addr,val] -> [val,addr]
+        pushb 4
+        call eopc
+        pushd w_st64
+        pushb 4
+        call eopc
+        ret
+
+; x++ / x-- — pincd(dir), cur=id
+pincd:  st pid_
+        call lfind
+        st t
+        ld t
+        jz pi_arg
+        ld t
+        pushb 10
+        add
+        ld64
+        st asd_
+        pushb 1
+        st asm_
+        goto pi_ld
+pi_arg: call afind
+        st t
+        ld t
+        jz pi_glb
+        ld t
+        pushb 10
+        add
+        ld64
+        st t
+        ld nargs
+        pushb 1
+        sub
+        ld t
+        sub
+        pushb 8
+        mul
+        st asd_
+        pushb 1
+        st asm_
+        goto pi_ld
+pi_glb: call gfind
+        st t
+        ld t
+        jz err
+        pushb 2
+        st asm_
+        call cP_
+        call cL_
+        call epushd       ; [addr]
+        pushd w_ld64
+        pushb 4
+        call eopc         ; [val]
+        goto pi_op
+pi_ld:  ld asd_
+        call eldf         ; [val]
+pi_op:  pushi 1
+        call epushi
+        ld pid_
+        pushi 0
+        ge
+        jz pi_dc
+        pushd w_add
+        pushb 3
+        call eopc
+        goto pi_st
+pi_dc:  pushd w_sub
+        pushb 3
+        call eopc
+pi_st:  ld asm_
+        pushb 1
+        eq
+        jz pi_st64
+        ld asd_
+        call estf
+        ret
+pi_st64: pushd w_swap      ; [addr,val] -> [val,addr]
+        pushb 4
+        call eopc
+        pushd w_st64
+        pushb 4
+        call eopc
+        ret
+
+; ================= выражения =================
+pexpr:  call plor
+        ret
+
+plor:   call pland
+pll:    call cT_
+        pushi 7C7C        ; '||'
+        eq
+        jz pld
+        call adv
+        pushi 0
+        call epushi
+        pushd w_ne
+        pushb 2
+        call eopc         ; норм. e1 -> 0/1
+        call pland
+        pushi 0
+        call epushi
+        pushd w_ne
+        pushb 2
+        call eopc
+        pushd w_or
+        pushb 2
+        call eopc
+        goto pll
+pld:    ret
+
+pland:  call plbor
+pla:    call cT_
+        pushi 2626        ; '&&'
+        eq
+        jz plad
+        call adv
+        pushi 0
+        call epushi
+        pushd w_ne
+        pushb 2
+        call eopc
+        call plbor
+        pushi 0
+        call epushi
+        pushd w_ne
+        pushb 2
+        call eopc
+        pushd w_and
+        pushb 3
+        call eopc
+        goto pla
+plad:   ret
+
+plbor:  call plbxor
+plbo:   call cT_
+        pushb 7C          ; '|'
+        eq
+        jz plbod
+        call adv
+        call plbxor
+        pushb 7C
+        call ebin
+        goto plbo
+plbod:  ret
+
+plbxor: call plband
+plxo:   call cT_
+        pushb 5E          ; '^'
+        eq
+        jz plxod
+        call adv
+        call plband
+        pushb 5E
+        call ebin
+        goto plxo
+plxod:  ret
+
+plband: call pleq
+plba:   call cT_
+        pushb 26          ; '&'
+        eq
+        jz plbad
+        call adv
+        call pleq
+        pushb 26
+        call ebin
+        goto plba
+plbad:  ret
+
+pleq:   call plrel
+peql:   call cT_
+        st t
+        ld t
+        pushi 3D3D        ; '=='
+        eq
+        jnz peqo
+        ld t
+        pushi 213D        ; '!='
+        eq
+        jnz peqo
+        ret
+peqo:   ld t
+        call qs_push
+        call adv
+        call plrel
+        call qs_pop
+        call ebin
+        goto peql
+
+plrel:  call plsh
+prl:    call cT_
+        st t
+        ld t
+        pushb 3C          ; '<'
+        eq
+        jnz prlo
+        ld t
+        pushi 3C3D        ; '<='
+        eq
+        jnz prlo
+        ld t
+        pushb 3E          ; '>'
+        eq
+        jnz prlo
+        ld t
+        pushi 3E3D        ; '>='
+        eq
+        jnz prlo
+        ret
+prlo:   ld t
+        call qs_push
+        call adv
+        call plsh
+        call qs_pop
+        call ebin
+        goto prl
+
+plsh:   call pladd
+pshl:   call cT_
+        st t
+        ld t
+        pushi 3C3C        ; '<<'
+        eq
+        jnz psho
+        ld t
+        pushi 3E3E        ; '>>'
+        eq
+        jnz psho
+        ret
+psho:   ld t
+        call qs_push
+        call adv
+        call pladd
+        call qs_pop
+        call ebin
+        goto pshl
+
+pladd:  call plmul
+pal2:   call cT_
+        st t
+        ld t
+        pushb 2B          ; '+'
+        eq
+        jnz palo
+        ld t
+        pushb 2D          ; '-'
+        eq
+        jnz palo
+        ret
+palo:   ld t
+        call qs_push
+        call adv
+        call plmul
+        call qs_pop
+        call ebin
+        goto pal2
+
+plmul:  call lunary
+pmul:   call cT_
+        st t
+        ld t
+        pushb 2A          ; '*'
+        eq
+        jnz pmlo
+        ld t
+        pushb 2F          ; '/'
+        eq
+        jnz pmlo
+        ld t
+        pushb 25          ; '%'
+        eq
+        jnz pmlo
+        ret
+pmlo:   ld t
+        call qs_push
+        call adv
+        call lunary
+        call qs_pop
+        call ebin
+        goto pmul
+
+; ---- унарные ----
+lunary: call cT_
+        st t
+        ld t
+        pushb 2D          ; '-'
+        eq
+        jnz pu_neg
+        ld t
+        pushb 21          ; '!'
+        eq
+        jnz pu_not
+        ld t
+        pushb 7E          ; '~'
+        eq
+        jnz pu_inv
+        ld t
+        pushb 2A          ; '*'
+        eq
+        jnz pu_drf
+        ld t
+        pushb 26          ; '&'
+        eq
+        jnz pu_adr
+        call lpost
+        ret
+pu_neg: call adv
+        call lunary
+        pushd w_neg
+        call eopc
+        ret
+pu_not: call adv
+        call lunary
+        pushi 0
+        call epushi
+        pushd w_eq
+        pushb 2
+        call eopc
+        ret
+pu_inv: call adv
+        call lunary
+        pushd w_not
+        call eopc
+        ret
+pu_drf: call adv
+        call lunary
+        pushd w_ld64
+        pushb 4
+        call eopc
+        ret
+pu_adr: call adv
+        call cT_
+        pushb 1
+        ne
+        jnz err
+        call cP_
+        call cL_
+        call epushd       ; &name = pushd name
+        call adv
+        ret
+
+; ---- постфиксы: вызов/индекс ----
+lpost:  call lprim
+plol:   call cT_
+        pushb 28          ; '('
+        eq
+        jz plo_ix
+        call cs_push      ; сохранить имя текущего вызова
+        call adv
+        pushi 0
+        st narg_
+        pushi 0
+        st sarg_
+        pushi 0
+        st sysn_
+pa_lp:  call cT_
+        pushb 29          ; ')'
+        eq
+        jz pa_ax
+        goto pa_done
+pa_ax:  call cT_
+        pushb 3           ; строковый аргумент?
+        eq
+        jz pa_n0
+        call cL_
+        st sarg_          ; len для prn
+pa_n0:  ld lkw_
+        pushi 16          ; sys=22
+        eq
+        jz pa_nx
+        ld narg_
+        jnz pa_nx         ; sys: только arg0 = число
+        call cT_
+        pushb 2
+        ne
+        jz pa_nx
+        call cP_
+        call cL_
+        call nval
+        st sysn_
+        call adv
+        goto pa_com
+pa_nx:  call pexpr
+pa_com: narg_ = narg_ + #1
+        call cT_
+        pushb 2C          ; ','
+        eq
+        jz pa_lp
+        call adv
+        goto pa_lp
+pa_done: call adv          ; ')'
+        ; сохранить arg-контекст до cs_pop (sarg_ затирается восстановлением)
+        ld sarg_
+        st savg_
+        call cs_pop         ; восстановить имя текущего вызова
+        ld lkw_
+        jz pa_fn
+        ; intrinsics: 16 prn 17 pint 18 alloc 19 fwrite 21 exit 22 sys
+        ld lkw_
+        pushb 10          ; 16 = prn
+        eq
+        jz pk_pi
+        ld savg_
+        jz pa_p1
+        ld savg_
+        call epushi
+pa_p1:  pushb 1
+        call esys
+        pushb 0
+        call epushb       ; dummy-результат: стек-эффект = 1 значение
+        ret
+pk_pi:  ld lkw_
+        pushb 11          ; 17 = pint
+        eq
+        jz pk_al
+        pushb 2
+        call esys
+        pushb 0
+        call epushb
+        ret
+pk_al:  ld lkw_
+        pushb 12          ; 18 = alloc
+        eq
+        jz pk_fr
+        pushb 3
+        call esys
+        ret
+pk_fr:  ld lkw_
+        pushb 13          ; 19 = fread
+        eq
+        jz pk_fw
+        pushb 5
+        call esys
+        ; [ptr,size]: size -> gsz, верх = ptr
+        pushd w_pushd
+        pushb 5
+        call eins
+        pushb 20
+        call eo
+        pushd w_gsz
+        pushb 3
+        call ew
+        pushb 0A
+        call eo
+        pushd w_st64
+        pushb 4
+        call eopc
+        ret
+pk_fw:  ld lkw_
+        pushb 14          ; 20 = fwrite
+        eq
+        jz pk_ex
+        pushb 4
+        call esys
+        pushb 0
+        call epushb       ; fwrite: dummy-результат
+        ret
+pk_ex:  ld lkw_
+        pushb 15          ; 21 = exit
+        eq
+        jz pk_sy
+        pushb 0
+        call esys
+        pushb 0
+        call epushb
+        ret
+pk_sy:  ld lkw_
+        pushb 16          ; 22 = sys
+        eq
+        jz pk_pk
+        ld sysn_
+        call esys
+        ld sysn_          ; sys 3/5 оставляют результат, 0/1/2/4 — нет
+        pushb 3
+        eq
+        jnz pk_sok
+        ld sysn_
+        pushb 5
+        eq
+        jnz pk_sok
+        pushb 0
+        call epushb
+pk_sok: ret
+pk_pk:  ld lkw_
+        pushb 17          ; 23 = poke8(addr,byte)
+        eq
+        jz pk_pe
+        pushd w_swap
+        pushb 4
+        call eopc
+        pushd w_st8
+        pushb 3
+        call eopc
+        pushb 0
+        call epushb       ; poke8: dummy-результат
+        ret
+pk_pe:  ld lkw_
+        pushb 18          ; 24 = peek8(addr) -> ld8
+        eq
+        jz err
+        pushd w_ld8
+        pushb 3
+        call eopc
+        ret
+pa_fn:  ld lidp_
+        ld lidl_
+        call ecall
+        ret
+
+; ---- стек бинарных операторов: a op (b op c) не затирает op ----
+qs_push: pushd qstk
+        ld qdep
+        pushb 8
+        mul
+        add
+        st64
+        qdep = qdep + #1
+        ret
+qs_pop: qdep = qdep - #1
+        pushd qstk
+        ld qdep
+        pushb 8
+        mul
+        add
+        ld64
+        ret
+
+; ---- стек контекста вызова: f(g()) не затирает имя f ----
+; слот 48 байт: {lidp_,lidl_,lkw_,narg_,sarg_,sysn_}
+cs_push: pushd cstk
+        ld cdep
+        pushb 30
+        mul
+        add
+        st t
+        ld t
+        ld lidp_
+        swap
+        st64
+        ld t
+        pushb 8
+        add
+        ld lidl_
+        swap
+        st64
+        ld t
+        pushb 10
+        add
+        ld lkw_
+        swap
+        st64
+        ld t
+        pushb 18
+        add
+        ld narg_
+        swap
+        st64
+        ld t
+        pushb 20
+        add
+        ld sarg_
+        swap
+        st64
+        ld t
+        pushb 28
+        add
+        ld sysn_
+        swap
+        st64
+        cdep = cdep + #1
+        ret
+cs_pop: cdep = cdep - #1
+        pushd cstk
+        ld cdep
+        pushb 30
+        mul
+        add
+        st t
+        ld t
+        ld64
+        st lidp_
+        ld t
+        pushb 8
+        add
+        ld64
+        st lidl_
+        ld t
+        pushb 10
+        add
+        ld64
+        st lkw_
+        ld t
+        pushb 18
+        add
+        ld64
+        st narg_
+        ld t
+        pushb 20
+        add
+        ld64
+        st sarg_
+        ld t
+        pushb 28
+        add
+        ld64
+        st sysn_
+        ret
+
+; ---- [i] индекс ----
+plo_ix: call cT_
+        pushb 5B
+        eq
+        jz plo_d
+        ld lart_
+        pushb 4
+        eq
+        jz pl_ixsave
+        pushd w_ld64
+        pushb 4
+        call eopc
+        pushb 1
+        st lart_
+pl_ixsave: ld lart_
+        call qs_push
+        call adv
+        call pexpr
+        pushb 5D
+        call expect
+        call qs_pop
+        st lart_
+        ld lart_
+        pushb 2
+        eq
+        jz pl_iw
+        pushd w_add
+        pushb 3
+        call eopc         ; b+i
+        pushd w_ld8
+        call eopc
+        goto plol
+pl_iw:  pushi 8
+        call epushi
+        pushd w_mul
+        pushb 3
+        call eopc
+        pushd w_add
+        pushb 3
+        call eopc
+        pushd w_ld64
+        pushb 4
+        call eopc
+        goto plol
+plo_d:  ret
+
+; ---- prim ----
+lprim:  call cT_
+        pushb 2           ; num
+        eq
+        jz lp_str
+        call cP_
+        call cL_
+        call nval
+        call epushi
+        call adv
+        ret
+lp_str: call cT_
+        pushb 3           ; str
+        eq
+        jz lp_par
+        call sintern
+        call epushds
+        call adv
+        ret
+lp_par: call cT_
+        pushb 28          ; '('
+        eq
+        jz lp_id
+        call adv
+        call pexpr
+        pushb 29
+        call expect
+        ret
+lp_id:  call cT_
+        pushb 1           ; id
+        eq
+        jz lp_kw
+        call lfind
+        st t
+        ld t
+        jz lp_a
+        ld t
+        pushb 10
+        add
+        ld64
+        call eldf
+        pushb 1
+        st lart_
+        call adv
+        ret
+lp_a:   call afind
+        st t
+        ld t
+        jz lp_c
+        ld t
+        pushb 10
+        add
+        ld64
+        st t
+        ld nargs
+        pushb 1
+        sub
+        ld t
+        sub
+        pushb 8
+        mul
+        call eldf
+        pushb 1
+        st lart_
+        call adv
+        ret
+lp_c:   call cfind
+        st t
+        ld t
+        jz lp_g
+        ld t
+        pushb 10
+        add
+        ld64
+        call epushi
+        call adv
+        ret
+lp_g:   call gfind
+        st t
+        ld t
+        jz lp_fn
+        ld t
+        pushb 10
+        add
+        ld64
+        st gtyp_          ; 0 скаляр 1 arr 2 byte 3 str
+        call pk_
+        pushb 28          ; '('
+        eq
+        jz lp_ga
+        ; имя = вызываемое — запомнить
+        call cP_
+        st lidp_
+        call cL_
+        st lidl_
+        pushb 0
+        st lkw_
+        call adv
+        ret
+lp_ga:  call pk_
+        pushb 5B          ; '['
+        eq
+        jz lp_gv
+        call cP_
+        call cL_
+        call epushd       ; pushd base
+        ld gtyp_
+        jz lp_gs
+        pushb 1
+        eq
+        jz lp_gb
+        pushb 2
+        st lart_          ; str/byte → byte-index
+        goto lp_gd
+lp_gb:  pushb 1
+        st lart_
+        goto lp_gd
+lp_gs:  pushb 4
+        st lart_          ; скаляр-ptr: ld64 сначала
+lp_gd:  call adv
+        ret
+lp_gv:  ld gtyp_
+        pushb 3
+        eq
+        jnz lp_gq
+        ld gtyp_
+        pushb 2
+        eq
+        jnz lp_gq
+        ; скаляр/arr как значение: pushd x;ld64
+        call cP_
+        call cL_
+        call epushd
+        pushd w_ld64
+        pushb 4
+        call eopc
+        pushb 1
+        st lart_
+        call adv
+        ret
+lp_gq:  ; str/byte: значение = адрес
+        call cP_
+        call cL_
+        call epushd
+        pushb 2
+        st lart_
+        call adv
+        ret
+lp_fn:  call pk_
+        pushb 28
+        eq
+        jz err
+        call cP_
+        st lidp_
+        call cL_
+        st lidl_
+        pushb 0
+        st lkw_
+        call adv
+        ret
+lp_kw:  call cT_
+        pushb 4
+        eq
+        jz err
+        call cL_
+        pushb 10          ; kwid < 16 → не вызываемое
+        lt
+        jnz err
+        call cL_
+        st lidl_
+        call cP_
+        st lidp_
+        ld lidl_
+        st lkw_
+        call adv          ; consume keyword
+        call cT_
+        pushb 28          ; '('
+        eq
+        jz lkw_np
+        ret
+lkw_np: ld lkw_
+        pushb 10          ; 16 = prn
+        eq
+        jnz lkw_prn
+        ld lkw_
+        pushb 11          ; 17 = pint
+        eq
+        jnz lkw_pint
+        ld lkw_
+        pushb 12          ; 18 = alloc
+        eq
+        jnz lkw_alloc
+        ld lkw_
+        pushb 15          ; 21 = exit
+        eq
+        jnz lkw_exit
+        goto err
+lkw_prn: call cT_
+        pushb 3           ; str
+        eq
+        jz err
+        call cL_
+        st sarg_
+        call sintern
+        call epushds
+        call adv
+        ld sarg_
+        call epushi
+        pushb 1
+        call esys
+        pushb 0
+        call epushb
+        ret
+lkw_pint: call cT_
+        pushb 2           ; num
+        eq
+        jz err
+        call cP_
+        call cL_
+        call nval
+        call epushi
+        pushb 2
+        call esys
+        pushb 0
+        call epushb
+        ret
+lkw_alloc: call cT_
+        pushb 2           ; num
+        eq
+        jz err
+        call cP_
+        call cL_
+        call nval
+        call epushi
+        pushb 3
+        call esys
+        ret
+lkw_exit: call cT_
+        pushb 2           ; num
+        eq
+        jz err
+        call cP_
+        call cL_
+        call nval
+        call epushi
+        pushb 0
+        call esys
+        pushb 0
+        call epushb
+        ret
+
+; ================= intern строк =================
+; sintern: текущий str-токен → id (emit "sN: db .. 00" в dobuf)
+sintern: call cP_
+        call cL_
+        ld stab
+        ld sep_
+        ld stab
+        add
+        call sfind
+        st t
+        ld t
+        jz si_nw
+        ld t
+        pushb 10
+        add
+        ld64
+        ret
+si_nw:  call cP_
+        call cL_
+        ld ns_
+        ld stab
+        pushd sep_
+        call sadd
+        pushb 73          ; 's'
+        call deo
+        ld ns_
+        call dei
+        pushd w_cdb
+        pushb 5
+        call dew
+        call cP_
+        call cL_
+        call dstr
+        pushb 30
+        call deo
+        pushb 30
+        call deo
+        pushb 0A
+        call deo
+        ld ns_
+        st t
+        ns_ = ns_ + #1
+        ld t
+        ret
+
+; epushds(id): "        pushd sN\n"
+epushds: st etv_
+        pushd w_pushd
+        pushb 5
+        call eins
+        pushb 20
+        call eo
+        pushb 73
+        call eo
+        ld etv_
+        call ei
+        ret
+
+; ================= dobuf emit =================
+deo:    st t
+        ld dop
+        pushi 80000
+        ge
+        jz deo_ok
+        pushi 93
+        sys 00
+deo_ok: ld dobuf
+        ld dop
+        add
+        ld t
+        swap
+        st8
+        dop = dop + #1
+        ret
+
+dew:    st dwl_
+        st dwp_
+        pushb 0
+        st dwi_
+dwl:    ld dwi_
+        ld dwl_
+        ge
+        jnz dwd
+        ld dwp_
+        ld dwi_
+        add
+        ld8
+        call deo
+        dwi_ = dwi_ + #1
+        goto dwl
+dwd:    ret
+
+dei:    st dev_
+        ld dev_
+        pushi 0
+        lt
+        jz dei_p
+        pushb 2D
+        call deo
+        ld dev_
+        neg
+        st dev_
+dei_p:  ld ebuf
+        pushb 20
+        add
+        st dip_
+        ld dip_
+        st dis_
+deid:   ld dev_
+        pushb A
+        mod
+        pushb 30
+        add
+        st t
+        dip_ = dip_ - #1
+        ld dip_
+        ld t
+        swap
+        st8
+        ld dev_
+        pushb A
+        div
+        st dev_
+        ld dev_
+        jnz deid
+        ld dip_
+        ld dis_
+        ld dip_
+        sub
+        call dew
+        ret
+
+; dstr(ptr,len): "XX XX " hex байты в dobuf
+dstr:   st dsl_
+        st dsp_
+        pushb 0
+        st dsi_
+dsl:    ld dsi_
+        ld dsl_
+        ge
+        jnz dsd
+        ld dsp_
+        ld dsi_
+        add
+        ld8
+        call dhe
+        pushb 20
+        call deo
+        dsi_ = dsi_ + #1
+        goto dsl
+dsd:    ret
+
+dhe:    st dhb_
+        ld dhb_
+        pushb 4
+        shr
+        pushb F
+        and
+        call dhx
+        ld dhb_
+        pushb F
+        and
+        call dhx
+        ret
+dhx:    st t
+        ld t
+        pushb A
+        lt
+        jz dhx9
+        ld t
+        pushb 30
+        add
+        goto dhxw
+dhx9:   ld t
+        pushb 57
+        add
+dhxw:   call deo
+        ret
+
+
+.data
+; ---- файлы/буферы ----
+inb:    str "in.nit"
+outn:   str "outx.nbt"
+fsz:    dq 0
+fptr:   dq 0
+sp_:    dq 0
+se_:    dq 0
+te_:    dq 0
+tbuf:   dq 0
+tp_:    dq 0
+tc_:    dq 0
+sc_:    dq 0
+tkl_n:  dq 0
+ts_:    dq 0
+c_:     dq 0
+k_:     dq 0
+kl_:    dq 0
+kwt_:   dq 0
+kwl_:   dq 0
+sqi_:   dq 0
+sqn_:   dq 0
+sqb_:   dq 0
+sqa_:   dq 0
+p2_:    dq 0
+; ---- выход ----
+obuf:   dq 0
+op:     dq 0
+dobuf:  dq 0
+dop:    dq 0
+; ---- таблицы ----
+gtab:   dq 0
+gop:    dq 0
+ftab:   dq 0
+loca:   dq 0
+lop:    dq 0
+argt:   dq 0
+aop:    dq 0
+ctab:   dq 0
+cop:    dq 0
+stab:   dq 0
+sep_:   dq 0
+ns_:    dq 0
+; ---- sfind/sadd ----
+sfe_:   dq 0
+sft_:   dq 0
+sfl_:   dq 0
+sfp_:   dq 0
+sda_:   dq 0
+sab_:   dq 0
+sav_:   dq 0
+sal_:   dq 0
+saf_:   dq 0
+sap_:   dq 0
+; ---- emit ----
+t:      dq 0
+tdp_:   dq 0
+ewl_:   dq 0
+ewp_:   dq 0
+ewi_:   dq 0
+ev_:    dq 0
+eip_:   dq 0
+eis_:   dq 0
+ehi_:   dq 0
+eol_:   dq 0
+eop_:   dq 0
+ejn_:   dq 0
+ebi_:   dq 0
+ebt_:   dq 0
+ebp_:   dq 0
+etv_:   dq 0
+etp_:   dq 0
+etl_:   dq 0
+tt_:    dq 0
+tt_p:   dq 0
+tl_:   dq 0
+ebuf:   dq 0
+        dq 0
+        dq 0
+        dq 0
+; sbuf: 16 уровней × 128 байт для step-секций вложенных for
+sbuf:   dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+; ---- nval ----
+nvl_:   dq 0
+nvp_:   dq 0
+nvv_:   dq 0
+; ---- парсер ----
+np_:    dq 0
+nl2_:   dq 0
+pcv_:   dq 0
+pgf_:   dq 0
+pgv_:   dq 0
+ismain: dq 0
+nargs:  dq 0
+aj_:    dq 0
+nl_:    dq 0
+entp_:  dq 0
+sav_o:  dq 0
+nlbl:   dq 0
+if1_:   dq 0
+if2_:   dq 0
+wl_:    dq 0
+wx_:    dq 0
+wc_:    dq 0
+brkd:   dq 0
+swl_:   dq 0
+swk_:   dq 0
+swn_:   dq 0
+prsq_:   dq 0
+lvd_:   dq 0
+svob_:  dq 0
+svop_:  dq 0
+slen_:  dq 0
+asd_:   dq 0
+asm_:   dq 0
+agt_:   dq 0
+pid_:   dq 0
+narg_:  dq 0
+sarg_:  dq 0
+sysn_:  dq 0
+lidp_:  dq 0
+lidl_:  dq 0
+lkw_:   dq 0
+lart_:  dq 0
+cdep:   dq 0
+qdep:   dq 0
+savg_:  dq 0
+qstk:   dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+cstk:   dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+gtyp_:  dq 0
+qop_:   dq 0
+dhb_:   dq 0
+dsl_:   dq 0
+dsp_:   dq 0
+dsi_:   dq 0
+dev_:   dq 0
+dip_:   dq 0
+dis_:   dq 0
+dwl_:   dq 0
+dwp_:   dq 0
+dwi_:   dq 0
+brks:   dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+; ---- строки эмита ----
+brkpad: dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        dq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+spc:    db 20 20 20 20 20 20 20 20
+sepch:  db 7C
+dtok:   db 0A 2E 64 61 74 61 0A   ; "\n.data\n"
+w_pushd: db 70 75 73 68 64
+w_pushi: db 70 75 73 68 69
+w_pushb: db 70 75 73 68 62
+w_call: db 63 61 6C 6C
+w_jmp:  db 6A 6D 70
+w_jz:   db 6A 7A
+w_jnz:  db 6A 6E 7A
+w_ldf:  db 6C 64 66
+w_stf:  db 73 74 66
+w_leave: db 6C 65 61 76 65
+w_sys:  db 73 79 73
+w_ret:  db 72 65 74
+w_halt: db 68 61 6C 74
+w_enter: db 65 6E 74 65 72
+w_eq:   db 65 71
+w_ne:   db 6E 65
+w_or:   db 6F 72
+w_and:  db 61 6E 64
+w_neg:  db 6E 65 67
+w_not:  db 6E 6F 74
+w_ld64: db 6C 64 36 34
+w_st64: db 73 74 36 34
+w_ld8:  db 6C 64 38
+w_st8:  db 73 74 38
+w_swap: db 73 77 61 70
+w_add:  db 61 64 64
+w_sub:  db 73 75 62
+w_mul:  db 6D 75 6C
+w_pop:  db 70 6F 70
+w_db:   db 64 62
+w_dq:   db 64 71
+w_zln:  db 20 30 0A
+w_cdb:  db 3A 20 64 62 20  ; ": db "
+w_main: db 6D 61 69 6E
+w_gsz:  db 67 73 7A
+w_gszl: db 67 73 7A 3A 20 64 71 20 30 0A   ; "gsz: dq 0\n"
+w_mnm:  db 6D 61 69 6E                   ; "main"
+; ---- ключ-таблицы: {len,id,bytes} term=0 ----
+kw2t:   db 02 01 66 6E
+        db 02 04 69 66
+        db 02 08 64 6F
+        db 00
+kw3t:   db 03 02 76 61 72
+        db 03 07 66 6F 72
+        db 03 10 70 72 6E
+        db 03 16 73 79 73
+        db 00
+kw4t:   db 04 05 65 6C 73 65
+        db 04 0A 63 61 73 65
+        db 04 0F 62 79 74 65
+        db 04 11 70 69 6E 74
+        db 04 15 65 78 69 74
+        db 04 19 67 6F 74 6F
+        db 00
+kw5t:   db 05 03 63 6F 6E 73 74
+        db 05 06 77 68 69 6C 65
+        db 05 0D 62 72 65 61 6B
+        db 05 12 61 6C 6C 6F 63
+        db 05 13 66 72 65 61 64
+        db 05 17 70 6F 6B 65 38
+        db 05 18 70 65 65 6B 38
+        db 00
+kw6t:   db 06 09 73 77 69 74 63 68
+        db 06 0C 72 65 74 75 72 6E
+        db 06 14 66 77 72 69 74 65
+        db 00
+kw7t:   db 07 0B 64 65 66 61 75 6C 74
+        db 00
+kw8t:   db 08 0E 63 6F 6E 74 69 6E 75 65
+        db 00
+; ---- btab: {type:dq, opchars:dq LE-packed} ----
+btab:   dq 000000000000002B 0000000000646461
+        dq 000000000000002D 0000000000627573
+        dq 000000000000002A 00000000006C756D
+        dq 000000000000002F 0000000000766964
+        dq 0000000000000025 0000000000646F6D
+        dq 0000000000003C3C 00000000006C6873
+        dq 0000000000003E3E 0000000000726873
+        dq 000000000000003C 000000000000746C
+        dq 0000000000003C3D 000000000000656C
+        dq 000000000000003E 0000000000007467
+        dq 0000000000003E3D 0000000000006567
+        dq 0000000000003D3D 0000000000007165
+        dq 000000000000213D 000000000000656E
+        dq 0000000000000026 0000000000646E61
+        dq 000000000000007C 000000000000726F
+        dq 000000000000005E 0000000000726F78
+        dq 0000000000000000 0000000000000000
